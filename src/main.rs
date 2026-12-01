@@ -8,6 +8,7 @@ mod icon;
 mod spotify;
 mod stats;
 mod store;
+mod taskbar;
 mod theme;
 mod tray;
 

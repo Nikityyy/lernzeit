@@ -4,6 +4,7 @@ use crate::core::{Command, Core, PausedBy, Run};
 use crate::spotify::{now, Remote};
 use crate::stats::{self, clock, hours_minutes, Entry};
 use crate::store::{Ms, SpaceMode};
+use crate::taskbar::TaskbarTimer;
 use crate::theme::{self, regular, semibold, Theme};
 use crate::{autostart, tray};
 use chrono::{Datelike, Duration, NaiveDate};
@@ -37,6 +38,7 @@ pub struct App {
     covers: HashMap<String, egui::TextureHandle>,
     quitting: Arc<AtomicBool>,
     tray: tray::Tray,
+    taskbar_timer: TaskbarTimer,
     tooltip: String,
     /// Heights of the timer and of the cards under it, measured in the previous frame.
     timer_height: f32,
@@ -79,6 +81,7 @@ impl App {
             covers: HashMap::new(),
             quitting,
             tray,
+            taskbar_timer: TaskbarTimer::new(cc.egui_ctx.clone()),
             tooltip: String::new(),
             timer_height: 230.0,
             bottom_height: 220.0,
@@ -111,9 +114,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let t = Theme::for_mode(ui.visuals().dark_mode);
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = now();
 
         // Closing the window keeps Lernzeit running in the tray.
@@ -125,23 +126,34 @@ impl eframe::App for App {
         if self.pending_music.is_some_and(|(wanted, until)| actual_playing == wanted || std::time::Instant::now() >= until) {
             self.pending_music = None;
         }
-        if self.page != Page::Settings && ctx.input(|i| i.key_pressed(Key::Space)) {
-            let command = self.core.lock().unwrap().toggle(now);
-            self.send(command);
-        }
-
-        let (running, session) = {
+        let (run, session, show_taskbar_timer, offset) = {
             let mut core = self.core.lock().unwrap();
             core.tick(now);
-            (core.running_since().is_some(), core.session(now))
+            if let Some(offset) = self.taskbar_timer.moved_offset() {
+                core.store.settings.taskbar_timer_offset = offset;
+                core.store.save_settings();
+            }
+            let settings = &core.store.settings;
+            (core.run, core.session(now), !settings.hide_taskbar_timer, settings.taskbar_timer_offset)
         };
+        self.taskbar_timer.update(show_taskbar_timer, offset, run, session, now);
+        let running = matches!(run, Run::Running { .. });
         if running {
-            ctx.request_repaint_after(std::time::Duration::from_millis((1000 - session % 1000) as u64 + 5));
+            ctx.request_repaint_after(std::time::Duration::from_millis((1000 - session.rem_euclid(1000)) as u64 + 5));
         }
         let tooltip = if running { format!("Lernzeit · {}", clock(session)) } else { "Lernzeit".to_owned() };
         if tooltip != self.tooltip {
             self.tray.set_tooltip(&tooltip);
             self.tooltip = tooltip;
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let t = Theme::for_mode(ui.visuals().dark_mode);
+        let now = now();
+        if self.page != Page::Settings && ui.ctx().input(|i| i.key_pressed(Key::Space)) {
+            let command = self.core.lock().unwrap().toggle(now);
+            self.send(command);
         }
 
         egui::Frame::new().fill(t.background).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
@@ -445,20 +457,28 @@ impl App {
                 }
             }
         });
-        let dir = core.store.dir().to_path_buf();
-        drop(core);
-
+        theme::section(ui, t, "SPOTIFY");
+        theme::list(ui, t, |ui| {
+            let on = core.store.settings.spotify_pauses_timer;
+            if settings_switch(ui, t, 0, 1, "Spotify pausiert den Timer", on) {
+                core.set_spotify_pauses_timer(!on);
+            }
+        });
         theme::section(ui, t, "ALLGEMEIN");
         theme::list(ui, t, |ui| {
-            let (rect, _) = theme::row(ui, t, 0, 1, Sense::hover());
-            ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, "Mit Windows starten", regular(15.0), t.label);
-            let knob = Rect::from_min_max(rect.right_center() - Vec2::new(51.0, 15.5), rect.right_center() + Vec2::new(0.0, 15.5));
-            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(knob));
+            let show = !core.store.settings.hide_taskbar_timer;
+            if settings_switch(ui, t, 0, 2, "Timer in der Taskleiste", show) {
+                core.store.settings.hide_taskbar_timer = show;
+                core.store.save_settings();
+                ui.ctx().request_repaint();
+            }
             let on = autostart::enabled();
-            if theme::switch(&mut slot, t, on).clicked() {
+            if settings_switch(ui, t, 1, 2, "Mit Windows starten", on) {
                 autostart::set(!on);
             }
         });
+        let dir = core.store.dir().to_path_buf();
+        drop(core);
 
         theme::section(ui, t, "DATEN");
         theme::list(ui, t, |ui| {
@@ -474,6 +494,16 @@ impl App {
             ui.label(egui::RichText::new(concat!("Lernzeit ", env!("CARGO_PKG_VERSION"))).font(regular(12.0)).color(t.secondary));
         });
     }
+}
+
+fn settings_switch(ui: &mut Ui, t: &Theme, index: usize, count: usize, label: &str, on: bool) -> bool {
+    let (rect, _) = theme::row(ui, t, index, count, Sense::hover());
+    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, regular(15.0), t.label);
+    let knob = Rect::from_min_max(rect.right_center() - Vec2::new(51.0, 15.5), rect.right_center() + Vec2::new(0.0, 15.5));
+    let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(knob));
+    let response = theme::switch(&mut slot, t, on);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
+    response.clicked()
 }
 
 /// The days the range covers: `from` inclusive, `to` exclusive.

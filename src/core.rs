@@ -2,7 +2,7 @@
 //!
 //! Rules:
 //! - You start a session yourself. Music alone never counts as study time.
-//! - When Spotify stops while the timer runs, the timer pauses at the moment the music
+//! - If enabled, when Spotify stops while the timer runs, the timer pauses at the moment the music
 //!   stopped. When Spotify plays again, the timer resumes, but only if Spotify paused it.
 //! - Music heard while the timer runs goes into the listening stats.
 
@@ -154,7 +154,7 @@ impl Core {
     pub fn spotify_playing(&mut self, playing: bool, at: Ms) {
         self.playing = playing;
         let expected = self.expect.take().is_some_and(|(state, until)| state == playing && at <= until);
-        if !expected {
+        if self.store.settings.spotify_pauses_timer && !expected {
             match (playing, self.run) {
                 (false, Run::Running { .. }) => self.pause(at, PausedBy::Spotify),
                 (true, Run::Paused { by: PausedBy::Spotify }) => self.resume(at),
@@ -162,6 +162,14 @@ impl Core {
             }
         }
         self.sync_listening(at);
+    }
+
+    pub fn set_spotify_pauses_timer(&mut self, enabled: bool) {
+        self.store.settings.spotify_pauses_timer = enabled;
+        if !enabled && self.run == (Run::Paused { by: PausedBy::Spotify }) {
+            self.run = Run::Paused { by: PausedBy::You };
+        }
+        self.store.save_settings();
     }
 
     pub fn spotify_track(&mut self, track: Option<Track>, at: Ms) {
@@ -262,6 +270,7 @@ mod tests {
     #[test]
     fn spotify_pause_pauses_and_resumes_the_timer() {
         let mut c = core();
+        c.set_spotify_pauses_timer(true);
         c.spotify_playing(true, 0);
         assert_eq!(c.toggle(0), None, "music already plays");
         c.spotify_playing(false, 60_000);
@@ -275,6 +284,7 @@ mod tests {
     #[test]
     fn spotify_does_not_resume_a_timer_you_paused() {
         let mut c = core();
+        c.set_spotify_pauses_timer(true);
         c.spotify_playing(true, 0);
         c.store.settings.space = SpaceMode::TimerOnly;
         c.toggle(0);
@@ -304,6 +314,7 @@ mod tests {
     #[test]
     fn music_only_keeps_the_timer_running() {
         let mut c = core();
+        c.set_spotify_pauses_timer(true);
         c.spotify_playing(true, 0);
         c.toggle(0);
         assert_eq!(c.toggle_music(1_000), Some(Command::Pause));
@@ -314,6 +325,35 @@ mod tests {
         c.spotify_playing(true, 2_100);
         c.spotify_playing(false, 9_000);
         assert_eq!(c.run, Run::Paused { by: PausedBy::Spotify });
+    }
+
+    #[test]
+    fn external_spotify_events_leave_the_timer_running_by_default() {
+        let mut c = core();
+        c.spotify_track(song("A"), 0);
+        c.spotify_playing(true, 0);
+        c.toggle(0);
+        c.spotify_playing(false, 10_000);
+        c.spotify_track(None, 11_000);
+        c.spotify_playing(true, 15_000);
+        assert_eq!(c.run, Run::Running { since: 0 });
+        assert_eq!(c.session(20_000), 20_000);
+        assert_eq!(c.store.listening.len(), 1);
+        assert_eq!(c.store.listening[0].end, 10_000);
+    }
+
+    #[test]
+    fn disabling_follow_keeps_a_spotify_paused_timer_paused() {
+        let mut c = core();
+        c.set_spotify_pauses_timer(true);
+        c.spotify_playing(true, 0);
+        c.toggle(0);
+        c.spotify_playing(false, 10_000);
+        c.set_spotify_pauses_timer(false);
+        c.set_spotify_pauses_timer(true);
+        c.spotify_playing(true, 20_000);
+        assert_eq!(c.run, Run::Paused { by: PausedBy::You });
+        assert_eq!(c.session(30_000), 10_000);
     }
 
     #[test]

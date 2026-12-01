@@ -58,6 +58,9 @@ pub enum SpaceMode {
 pub struct Settings {
     pub space: SpaceMode,
     pub clock_imported: bool,
+    pub spotify_pauses_timer: bool,
+    pub hide_taskbar_timer: bool,
+    pub taskbar_timer_offset: i32,
 }
 
 #[derive(Serialize, Deserialize)]

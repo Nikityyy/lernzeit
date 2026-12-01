@@ -2,7 +2,7 @@
 
 I study with Spotify playing and used the focus sessions in the Windows Clock app to time it. Two things bothered me. The Clock app shows little more than today's total, so I never knew how much I studied this week. And when I paused the music for a break, I often forgot to pause the clock, so the time was wrong.
 
-Lernzeit is a study timer that follows Spotify. Pause the music and the timer pauses at the same second. Play it again and the timer goes on. It keeps every session and shows how much you studied per day, week, month and year, at what time of day, and which songs, artists and podcasts you listened to while studying.
+Lernzeit is a study timer with optional Spotify playback sync. It keeps every session and shows how much you studied per day, week, month and year, at what time of day, and which songs, artists and podcasts you listened to while studying.
 
 <p>
   <img src="docs/timer.png" alt="The timer" width="49%">
@@ -25,8 +25,8 @@ To build it yourself, install [Rust](https://rustup.rs) with the Windows MSVC bu
 
 Press the red button or the space bar to start a session. Lernzeit never starts one on its own; music alone does not count as study time.
 
-- **Spotify pauses**: the timer pauses at the moment the music stopped.
-- **Spotify plays again**: the timer goes on, but only if Spotify paused it. A timer you paused yourself stays paused.
+- **Spotify**: the timer keeps running when playback stops. Enable **Spotify pausiert den Timer** in Settings if you want Spotify playback to pause and resume the timer. A timer you paused yourself stays paused.
+- **Taskbar timer**: see elapsed study time beside the notification area on the primary display. Drag the timer horizontally to move it. **Timer in der Taskleiste** in Settings controls visibility.
 - **Space bar**: in Settings you choose what it pauses: the timer and the music, only the timer (the music keeps playing), or only the music.
 - **Closing the window** keeps Lernzeit in the tray. Quit it from the tray menu.
 
