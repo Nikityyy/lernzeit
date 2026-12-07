@@ -3,7 +3,7 @@
 use crate::core::{Command, Core, PausedBy, Run};
 use crate::spotify::{now, Remote};
 use crate::stats::{self, clock, hours_minutes, Entry};
-use crate::store::{Ms, SpaceMode};
+use crate::store::{Ms, SpaceMode, SyncState};
 use crate::taskbar::TaskbarTimer;
 use crate::theme::{self, regular, semibold, Theme};
 use crate::{autostart, tray};
@@ -46,6 +46,8 @@ pub struct App {
     pending_music: Option<(bool, std::time::Instant)>,
     restore_event: HANDLE,
     restore_listener: Option<std::thread::JoinHandle<()>>,
+    /// Asks the sync thread to read the other devices now.
+    sync_wake: std::sync::mpsc::Sender<()>,
 }
 
 impl App {
@@ -72,6 +74,18 @@ impl App {
             }
             unsafe { let _ = CloseHandle(event); }
         });
+        let (sync_wake, wake) = std::sync::mpsc::channel();
+        let (sync_core, apply_core, sync_context) = (core.clone(), core.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || {
+            crate::sync::watch(
+                wake,
+                || sync_core.lock().unwrap().store.sync_folder(),
+                |others| {
+                    apply_core.lock().unwrap().store.set_others(others);
+                    sync_context.request_repaint();
+                },
+            )
+        });
         Self {
             core,
             remote,
@@ -88,6 +102,7 @@ impl App {
             pending_music: None,
             restore_event,
             restore_listener: Some(restore_listener),
+            sync_wake,
         }
     }
 
@@ -163,7 +178,9 @@ impl eframe::App for App {
             match self.page {
                 Page::Timer => self.timer_page(ui, &t, now),
                 Page::Stats => self.stats_page(ui, &t, now),
-                Page::Settings => self.settings_page(ui, &t),
+                Page::Settings => {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.settings_page(ui, &t));
+                }
             }
         });
     }
@@ -475,6 +492,27 @@ impl App {
             let on = autostart::enabled();
             if settings_switch(ui, t, 1, 2, "Mit Windows starten", on) {
                 autostart::set(!on);
+            }
+        });
+        theme::section(ui, t, "SYNCHRONISIERUNG");
+        let sync = core.store.sync_state();
+        theme::list(ui, t, |ui| match sync {
+            SyncState::Unavailable => {
+                let (rect, _) = theme::row(ui, t, 0, 1, Sense::hover());
+                ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, "OneDrive nicht gefunden", regular(15.0), t.secondary);
+            }
+            SyncState::Off | SyncState::On { .. } => {
+                let on = matches!(sync, SyncState::On { .. });
+                let count = if on { 2 } else { 1 };
+                if settings_switch(ui, t, 0, count, "Über OneDrive synchronisieren", on) {
+                    core.store.set_sync(!on);
+                    let _ = self.sync_wake.send(());
+                }
+                if let SyncState::On { devices } = sync {
+                    let (rect, _) = theme::row(ui, t, 1, count, Sense::hover());
+                    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, "Geräte", regular(15.0), t.label);
+                    ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, devices.to_string(), regular(15.0), t.secondary);
+                }
             }
         });
         let dir = core.store.dir().to_path_buf();

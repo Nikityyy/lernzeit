@@ -29,6 +29,7 @@ Press the red button or the space bar to start a session. Lernzeit never starts 
 - **Taskbar timer**: see elapsed study time beside the notification area on the primary display. Drag the timer horizontally to move it. **Timer in der Taskleiste** in Settings controls visibility.
 - **Space bar**: in Settings you choose what it pauses: the timer and the music, only the timer (the music keeps playing), or only the music.
 - **Closing the window** keeps Lernzeit in the tray. Quit it from the tray menu.
+- **Several PCs**: if OneDrive is set up, Lernzeit shares your history between all PCs signed in to the same OneDrive, with no account or setup. Settings shows how many devices take part, and **Über OneDrive synchronisieren** turns it off.
 
 A study day ends at 4:00 in the morning, so a session past midnight counts for the day you started it. Spotify Free ads are not counted as music.
 
@@ -39,6 +40,8 @@ On first launch, Lernzeit takes over every focus session (Fokussitzung) recorded
 Lernzeit reads Spotify through Windows' media controls, the same ones behind the media keys and the volume flyout. It needs no Spotify account or login, and it works with the Spotify desktop app only.
 
 Sessions and listening go into two JSON Lines files, one line per stretch. A running session is saved every 30 seconds, so a crash or shutdown loses at most that much.
+
+With OneDrive, each PC also copies these two files into its own folder in `OneDrive\Lernzeit` after every change and reads the other PCs' folders once a minute. Every file has a single writer, so OneDrive never has a conflict to resolve. Time recorded on two PCs at once counts once. `%APPDATA%\Lernzeit` stays the master copy, so nothing is lost when OneDrive is offline, and a PC whose `%APPDATA%` was wiped takes its history back from OneDrive. Settings stay per PC.
 
 ## License
 

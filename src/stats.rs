@@ -118,8 +118,20 @@ pub fn top(listening: &[Listen], from: NaiveDate, to: NaiveDate, n: usize) -> To
     }
 }
 
-fn spans(study: &[Study], open: Option<(Ms, Ms)>) -> impl Iterator<Item = (Ms, Ms)> + '_ {
-    study.iter().map(|s| (s.start, s.end)).chain(open)
+/// The time covered by the stretches and the open one, oldest first. Stretches that
+/// overlap, such as a timer running on two devices at once or a Clock session imported
+/// next to a Lernzeit one, are joined, so no moment counts twice.
+fn spans(study: &[Study], open: Option<(Ms, Ms)>) -> Vec<(Ms, Ms)> {
+    let mut spans: Vec<_> = study.iter().map(|s| (s.start, s.end)).chain(open).filter(|(start, end)| end > start).collect();
+    spans.sort_unstable();
+    let mut joined: Vec<(Ms, Ms)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match joined.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
 }
 
 /// "3 Std. 12 Min.", "45 Min.", "0 Min."
@@ -181,6 +193,19 @@ mod tests {
         let d = NaiveDate::from_ymd_opt(2026, 11, 17).unwrap();
         let h = per_hour(&[s], None, d, d + Duration::days(1));
         assert_eq!((h[20], h[21], h[22]), (30 * 60_000, 60 * 60_000, 0));
+    }
+
+    #[test]
+    fn overlapping_stretches_count_once() {
+        let s = |h0, m0, h1, m1| Study { start: at(2026, 11, 17, h0, m0), end: at(2026, 11, 17, h1, m1), imported: false };
+        // One device 10:00-11:00, the other 10:30-11:30, and the open stretch 11:15-12:00.
+        let study = [s(10, 0, 11, 0), s(10, 30, 11, 30)];
+        let open = Some((at(2026, 11, 17, 11, 15), at(2026, 11, 17, 12, 0)));
+        let d = NaiveDate::from_ymd_opt(2026, 11, 17).unwrap();
+        assert_eq!(per_day(&study, open)[&d], 120 * 60_000);
+        let h = per_hour(&study, open, d, d + Duration::days(1));
+        assert_eq!((h[10], h[11]), (60 * 60_000, 60 * 60_000));
+        assert_eq!(per_day(&[s(10, 0, 11, 0), s(12, 0, 13, 0)], None)[&d], 120 * 60_000, "gaps stay gaps");
     }
 
     #[test]
