@@ -27,3 +27,16 @@ fn distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
     ((p.0 - a.0 - t * dx).powi(2) + (p.1 - a.1 - t * dy).powi(2)).sqrt()
 }
+
+/// The icon as a Windows icon of `size` x `size` pixels.
+pub fn hicon(size: u32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    let mut pixels = rgba(size);
+    // Windows wants BGRA, plus an AND mask that is ignored for 32-bit icons with alpha.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let mask = vec![0u8; (size * size / 8) as usize];
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::CreateIcon(None, size as i32, size as i32, 1, 32, mask.as_ptr(), pixels.as_ptr()).ok()
+    }
+}

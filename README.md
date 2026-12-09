@@ -17,9 +17,9 @@ Windows 10 or 11 (64-bit). Download the latest `Lernzeit-Setup` from the [releas
 
 Lernzeit updates itself. It checks for a new release at launch and then every hour, downloads it in the background and verifies its SHA-256 checksum. It swaps the new version in when you are not using the window. A running timer carries on without a gap, and the window reopens where it was. **Automatisch aktualisieren** in Settings turns this off. Then, or to update from 0.1.6 or older, quit Lernzeit from its tray menu and run the newer installer. Your history stays in `%APPDATA%\Lernzeit`. Uninstalling removes the app and shortcuts but keeps that history.
 
-The installer is not code-signed yet, so Windows may show an unknown-publisher or SmartScreen warning. The release includes a SHA-256 checksum. `Lernzeit.exe` is also available if you prefer to run it without installing.
+The installer is not code-signed yet, so Windows may show an unknown-publisher or SmartScreen warning. The release includes a SHA-256 checksum. `Lernzeit.exe` is the same program under its plain name, which runs without installing.
 
-To build it yourself, install [Rust](https://rustup.rs) with the Windows MSVC build tools and run `cargo build --release --locked`. To build the installer, also install [Inno Setup 6.7.4](https://jrsoftware.org/inno-setup/downloads) and run `powershell -File .\build-installer.ps1`.
+To build it yourself, install [Rust](https://rustup.rs) with the Windows MSVC build tools and run `cargo build --release --locked`. `powershell -File .\build-installer.ps1` writes the release files. The app installs itself when it runs as `Lernzeit-Setup-<version>.exe`, so the setup is a renamed copy of `Lernzeit.exe`; `Lernzeit.exe --uninstall` removes it again.
 
 ## Use
 

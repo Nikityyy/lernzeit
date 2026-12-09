@@ -3,7 +3,7 @@
 use crate::core::Run;
 use crate::stats::clock;
 use crate::store::Ms;
-use eframe::egui;
+use super::window::Waker;
 use std::cell::Cell;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -31,7 +31,7 @@ struct Drag {
     /// Where the window sits at offset 0, in the taskbar's client coordinates.
     origin: Cell<(i32, i32)>,
     changed: Cell<bool>,
-    ctx: egui::Context,
+    waker: Waker,
 }
 
 #[derive(PartialEq)]
@@ -44,7 +44,7 @@ struct Surface {
 }
 
 impl TaskbarTimer {
-    pub fn new(ctx: egui::Context) -> Self {
+    pub fn new(waker: Waker) -> Self {
         let instance = unsafe { GetModuleHandleW(None).map(HINSTANCE::from).unwrap_or_default() };
         unsafe {
             let registered = RegisterClassW(&WNDCLASSW {
@@ -69,7 +69,7 @@ impl TaskbarTimer {
                 dpi: Cell::new(96),
                 origin: Cell::new((0, 0)),
                 changed: Cell::new(false),
-                ctx,
+                waker,
             }),
             surface: None,
             update_at: None,
@@ -86,7 +86,7 @@ impl TaskbarTimer {
             return;
         }
         let moving = self.drag.start.get().is_some();
-        self.drag.ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        self.drag.waker.tick_after(std::time::Duration::from_millis(500));
         let instant = std::time::Instant::now();
         if !moving && self.update_at.is_some_and(|last| instant.duration_since(last).as_millis() < 100) {
             return;
@@ -186,7 +186,7 @@ impl Drag {
             let _ = KillTimer(Some(window), DRAG_TIMER);
             self.start.set(None);
             self.changed.set(offset != self.offset.get());
-            self.ctx.request_repaint();
+            self.waker.tick_after(std::time::Duration::ZERO);
             return;
         }
         let mut cursor = POINT::default();

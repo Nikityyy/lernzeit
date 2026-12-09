@@ -1,0 +1,772 @@
+//! The window's contents: the timer, the statistics and the settings.
+
+pub mod geom;
+pub mod kit;
+mod theme;
+
+use crate::core::{Command, Core, PausedBy, Run};
+use crate::export;
+use crate::spotify::{now, Remote};
+use crate::stats::{self, clock, hours_minutes, Entry};
+use crate::store::{Ms, SpaceMode, SyncState};
+use crate::update::{self, Updater};
+use crate::win::gfx::Image;
+use crate::win::taskbar::TaskbarTimer;
+use crate::win::tray::{self, Tray};
+use crate::win::window::{self, Waker};
+use crate::win::{autostart, image};
+use chrono::{Datelike, Duration, NaiveDate};
+use geom::{v2, Color, Rect};
+use kit::{id, light, regular, semibold, Align, Column, Ui};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use theme::{color, label, label_centered, ROW_MIN, SPACING, SPACING_X};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{OpenEventW, SetEvent, WaitForSingleObject, INFINITE, SYNCHRONIZATION_SYNCHRONIZE};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Timer,
+    Stats,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Range {
+    Week,
+    Month,
+    Year,
+}
+
+pub struct App {
+    core: Arc<Mutex<Core>>,
+    remote: Remote,
+    page: Page,
+    back_to: Page,
+    range: Range,
+    covers: HashMap<String, Rc<Image>>,
+    quitting: Arc<AtomicBool>,
+    tray: Tray,
+    taskbar_timer: TaskbarTimer,
+    tooltip: String,
+    /// Heights of the timer and of the cards under it, measured in the previous frame.
+    timer_height: f32,
+    bottom_height: f32,
+    pending_music: Option<(bool, std::time::Instant)>,
+    restore_event: HANDLE,
+    restore_listener: Option<std::thread::JoinHandle<()>>,
+    /// Asks the sync thread to read the other devices now.
+    sync_wake: std::sync::mpsc::Sender<()>,
+    updater: Updater,
+    waker: Waker,
+}
+
+impl App {
+    pub fn new(waker: &Waker, core: Arc<Mutex<Core>>, restore_event: HANDLE, handover: Option<update::Handover>) -> Self {
+        let repaint = waker.clone();
+        let remote = crate::spotify::start(core.clone(), move || repaint.repaint());
+        let quitting = Arc::new(AtomicBool::new(false));
+        let tray = {
+            let (waker, core, remote, quitting) = (waker.clone(), core.clone(), remote.clone(), quitting.clone());
+            Tray::new(move |action| match action {
+                tray::Action::Open => waker.command(window::Command::Show),
+                tray::Action::Toggle => {
+                    if let Some(command) = core.lock().unwrap().toggle(now()) {
+                        remote.send(command);
+                    }
+                    waker.repaint();
+                }
+                tray::Action::Quit => {
+                    quitting.store(true, Ordering::Relaxed);
+                    waker.command(window::Command::Close);
+                }
+            })
+        };
+        let restore_waker = waker.clone();
+        let restore_quitting = quitting.clone();
+        let restore_listener = std::thread::spawn(move || {
+            let Ok(event) = (unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &crate::restore_event_name()) }) else {
+                return;
+            };
+            loop {
+                if unsafe { WaitForSingleObject(event, INFINITE) } != WAIT_OBJECT_0 {
+                    break;
+                }
+                if restore_quitting.load(Ordering::Relaxed) {
+                    break;
+                }
+                restore_waker.command(window::Command::Show);
+            }
+            unsafe { let _ = CloseHandle(event); }
+        });
+        let (sync_wake, wake) = std::sync::mpsc::channel();
+        let (sync_core, apply_core, sync_waker) = (core.clone(), core.clone(), waker.clone());
+        std::thread::spawn(move || {
+            crate::sync::watch(
+                wake,
+                || sync_core.lock().unwrap().store.sync_folder(),
+                |others| {
+                    apply_core.lock().unwrap().store.set_others(others);
+                    sync_waker.repaint();
+                },
+            )
+        });
+        let (update_core, update_waker) = (core.clone(), waker.clone());
+        let updater = Updater::start(
+            move || !update_core.lock().unwrap().store.settings.auto_update_off,
+            move || update_waker.repaint(),
+        );
+        if handover.and_then(|h| h.window).is_some_and(|w| w.minimized) {
+            waker.command(window::Command::Minimize);
+        }
+        let (page, range) = handover.map_or((0, 0), |h| (h.page, h.range));
+        Self {
+            core,
+            remote,
+            page: [Page::Timer, Page::Stats, Page::Settings].get(page as usize).copied().unwrap_or(Page::Timer),
+            back_to: Page::Timer,
+            range: [Range::Week, Range::Month, Range::Year].get(range as usize).copied().unwrap_or(Range::Week),
+            covers: HashMap::new(),
+            quitting,
+            tray,
+            taskbar_timer: TaskbarTimer::new(waker.clone()),
+            tooltip: String::new(),
+            timer_height: 230.0,
+            bottom_height: 220.0,
+            pending_music: None,
+            restore_event,
+            restore_listener: Some(restore_listener),
+            sync_wake,
+            updater,
+            waker: waker.clone(),
+        }
+    }
+
+    /// Swaps in a downloaded update once nobody would notice, handing the running timer
+    /// to the new version.
+    fn update_when_quiet(&mut self, now: Ms) {
+        let Some(staged) = self.updater.staged() else { return };
+        // Look again in a few seconds, as nothing else may wake the window.
+        self.waker.tick_after(std::time::Duration::from_secs(5));
+        let window = update::own_window();
+        if !update::quiet_moment(window) {
+            return;
+        }
+        // Holding the lock keeps the Spotify and sync threads from writing anything
+        // after the state is handed over.
+        let mut core = self.core.lock().unwrap();
+        let handover = update::Handover {
+            core: core.hand_over(now),
+            window: update::window_state(window),
+            page: self.page as u8,
+            range: self.range as u8,
+        };
+        match update::hand_over(&staged, &handover, core.store.dir()) {
+            Ok(()) => {
+                self.tray.remove();
+                self.taskbar_timer.close();
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("update: {e}");
+                core.keep_running(now);
+                self.updater.discard();
+            }
+        }
+    }
+
+    /// Asks for a redraw when what the window shows next changes on its own.
+    fn schedule_redraw(&self, running: bool, session: Ms, now: Ms) {
+        let wait = if running {
+            // The timer page shows the seconds tick by, the others only minutes.
+            let step = if self.page == Page::Timer { 1000 } else { 60_000 };
+            step - session.rem_euclid(step)
+        } else {
+            // Today's time starts over at 04:00.
+            stats::day_start(stats::study_day(now) + Duration::days(1)) - now
+        };
+        self.waker.repaint_after(std::time::Duration::from_millis(wait.max(0) as u64 + 5));
+        // The play button shows the wished-for state until Spotify confirms it or gives up.
+        if let Some((_, until)) = self.pending_music {
+            self.waker.repaint_after(until.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+
+    fn send(&mut self, command: Option<Command>) {
+        if let Some(command) = command {
+            self.pending_music = Some((command == Command::Play, std::time::Instant::now() + std::time::Duration::from_secs(4)));
+            self.remote.send(command);
+        }
+    }
+
+    /// The cover art for an artist or show and album, once Spotify has delivered it.
+    fn cover(&mut self, author: &str, album: &str) -> Option<(u64, Rc<Image>)> {
+        let key = crate::core::cover_key(author, album);
+        if let Some(image) = self.covers.get(&key) {
+            return Some((id(&key), image.clone()));
+        }
+        let path = self.core.lock().unwrap().store.cover_path(&key);
+        // Twice the largest size shown, for sharp covers on high-DPI displays.
+        let image = Rc::new(image::decode(&std::fs::read(path).ok()?, 128)?);
+        self.covers.insert(key.clone(), image.clone());
+        Some((id(&key), image))
+    }
+}
+
+impl crate::win::window::App for App {
+    fn logic(&mut self) {
+        let now = now();
+        let actual_playing = self.core.lock().unwrap().playing;
+        if self.pending_music.is_some_and(|(wanted, until)| actual_playing == wanted || std::time::Instant::now() >= until) {
+            self.pending_music = None;
+        }
+        let (run, session, show_taskbar_timer, offset) = {
+            let mut core = self.core.lock().unwrap();
+            core.tick(now);
+            if let Some(offset) = self.taskbar_timer.moved_offset() {
+                core.store.settings.taskbar_timer_offset = offset;
+                core.store.save_settings();
+            }
+            let settings = &core.store.settings;
+            (core.run, core.session(now), !settings.hide_taskbar_timer, settings.taskbar_timer_offset)
+        };
+        self.taskbar_timer.update(show_taskbar_timer, offset, run, session, now);
+        let running = matches!(run, Run::Running { .. });
+        self.schedule_redraw(running, session, now);
+        let tooltip = if running { format!("Lernzeit · {}", clock(session)) } else { "Lernzeit".to_owned() };
+        if tooltip != self.tooltip {
+            self.tray.set_tooltip(&tooltip);
+            self.tooltip = tooltip;
+        }
+        self.update_when_quiet(now);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, screen: Rect) {
+        let now = now();
+        if self.page != Page::Settings && ui.input.space {
+            let command = self.core.lock().unwrap().toggle(now);
+            self.send(command);
+        }
+        ui.rect(screen, 0.0, color::BACKGROUND);
+        // 16 points of margin at the sides, 12 at the top and bottom.
+        let mut col = Column::new(screen.left() + 16.0, screen.top() + 12.0, screen.width() - 32.0, SPACING);
+        let bottom = screen.bottom() - 12.0;
+        self.top_bar(ui, col.next(32.0));
+        col.space(12.0);
+        let area = Rect::from_min_max(v2(col.left(), col.y), v2(col.right(), bottom));
+        match self.page {
+            Page::Timer => self.timer_page(ui, area, now),
+            Page::Stats => self.stats_page(ui, area, now),
+            Page::Settings => ui.scroll(id("settings"), area, |ui, top| {
+                let mut col = Column::new(area.left(), top, area.width(), SPACING);
+                self.settings_page(ui, &mut col);
+                col.y
+            }),
+        }
+    }
+
+    /// Closing the window keeps Lernzeit running in the tray; the tray menu quits.
+    fn close_requested(&mut self) -> bool {
+        self.quitting.load(Ordering::Relaxed)
+    }
+
+    fn exit(&mut self) {
+        self.quitting.store(true, Ordering::Relaxed);
+        unsafe { let _ = SetEvent(self.restore_event); }
+        if let Some(listener) = self.restore_listener.take() {
+            let _ = listener.join();
+        }
+        self.core.lock().unwrap().shutdown(now());
+    }
+}
+
+impl App {
+    fn top_bar(&mut self, ui: &mut Ui, rect: Rect) {
+        if self.page == Page::Settings {
+            if theme::back_button(ui, rect).clicked {
+                self.page = self.back_to;
+            }
+            ui.text(rect.center(), Align::CENTER_CENTER, "Einstellungen", semibold(15.0), color::LABEL);
+            return;
+        }
+        let middle = Rect::from_center_size(rect.center(), v2(200.0, 32.0));
+        let current = if self.page == Page::Timer { 0 } else { 1 };
+        let chosen = theme::segmented(ui, middle, &["Timer", "Statistik"], current);
+        self.page = if chosen == 0 { Page::Timer } else { Page::Stats };
+        let gear = Rect::from_min_max(v2(rect.right() - 32.0, rect.top()), rect.max);
+        let response = theme::gear_button(ui, gear);
+        ui.tooltip(&response, "Einstellungen");
+        if response.clicked {
+            self.back_to = self.page;
+            self.page = Page::Settings;
+        }
+    }
+
+    // ---------------------------------------------------------------- Timer
+
+    fn timer_page(&mut self, ui: &mut Ui, full: Rect, now: Ms) {
+        let core = self.core.lock().unwrap();
+        let run = core.run;
+        let session = core.session(now);
+        let open = core.running_since().map(|since| (since, now));
+        let day = stats::study_day(now);
+        let monday = stats::monday(day);
+        let today = stats::studied(&core.store.study, open, day, day + Duration::days(1));
+        let week = stats::studied(&core.store.study, open, monday, monday + Duration::days(7));
+        let space = core.store.settings.space;
+        let spotify = core.spotify_found;
+        let playing = core.playing;
+        let track = core.track.clone();
+        drop(core);
+
+        let playing = self.pending_music.map_or(playing, |(wanted, _)| wanted);
+
+        // The cards sit at the bottom; the timer is centred in the space above them.
+        // Both heights are measured in the previous frame.
+        let bottom = Rect::from_min_max(v2(full.left(), full.bottom() - self.bottom_height), full.max);
+        let top = Rect::from_min_max(full.min, v2(full.right(), bottom.top()));
+
+        let mut timer = Column::new(top.left(), top.top(), top.width(), SPACING);
+        timer.space(((top.height() - self.timer_height) / 2.0 - 16.0).max(0.0));
+        let timer_top = timer.y;
+        let status = match run {
+            Run::Stopped => "Bereit",
+            Run::Running { .. } => "Läuft",
+            Run::Paused { by: PausedBy::You } => "Pausiert",
+            Run::Paused { by: PausedBy::Spotify } => "Pausiert · Musik aus",
+        };
+        label_centered(ui, &mut timer, status, regular(15.0), color::SECONDARY);
+        let is_running = matches!(run, Run::Running { .. });
+        big_clock(ui, &mut timer, &clock(session), is_running);
+        timer.space(20.0);
+        let tip = if is_running { "Pausieren (Leertaste)" } else { "Starten (Leertaste)" };
+        let slot = timer.next(76.0);
+        let button = theme::play_button(ui, Rect::from_center_size(slot.center(), v2(76.0, 76.0)), "play", color::ACCENT, color::ACCENT_HOVER, Color::WHITE, is_running);
+        ui.tooltip(&button, tip);
+        if button.clicked {
+            let command = self.core.lock().unwrap().toggle(now);
+            self.send(command);
+        }
+        timer.space(8.0);
+        // Always takes its space, so the layout stays still when it appears.
+        let slot = timer.next(28.0);
+        let rect = Rect::from_center_size(slot.center(), v2(120.0, 28.0));
+        // Also while stopped with today's time from another device on the clock.
+        if run != Run::Stopped || session > 0 {
+            let response = ui.interact(id("stop"), rect);
+            let ink = if response.hovered { color::LABEL } else { color::SECONDARY };
+            ui.text(rect.center(), Align::CENTER_CENTER, "Beenden", regular(15.0), ink);
+            ui.hand(&response);
+            if response.clicked {
+                self.core.lock().unwrap().stop(now);
+            }
+        }
+        let timer_height = timer.y - timer_top;
+
+        let mut cards = Column::new(bottom.left(), bottom.top(), bottom.width(), SPACING);
+        theme::card(ui, &mut cards, |ui, inner| {
+            let width = (inner.width - SPACING_X) / 2.0;
+            let mut height: f32 = 0.0;
+            for (i, (label_text, ms)) in [("Heute", today), ("Diese Woche", week)].into_iter().enumerate() {
+                let mut col = Column::new(inner.x + (width + SPACING_X) * i as f32, inner.y, width, SPACING);
+                label(ui, &mut col, label_text, regular(13.0), color::SECONDARY);
+                label(ui, &mut col, &hours_minutes(ms), semibold(20.0), color::LABEL);
+                height = height.max(col.bottom - inner.y);
+            }
+            inner.next(height);
+        });
+        cards.space(12.0);
+        theme::card(ui, &mut cards, |ui, inner| {
+            let cover = Rect::from_min_size(v2(inner.x, inner.y), v2(52.0, 52.0));
+            let image = track.as_ref().and_then(|tr| self.cover(tr.author(), &tr.album));
+            theme::cover(ui, cover, image);
+            let text_x = cover.right() + SPACING_X + 12.0;
+            let text_width = inner.right() - text_x - 36.0 - 12.0;
+            let (title, sub) = match (&track, spotify) {
+                (Some(tr), _) => (tr.title.clone(), tr.author().to_owned()),
+                (None, true) => ("Spotify".to_owned(), "Nichts ausgewählt".to_owned()),
+                (None, false) => ("Spotify ist nicht geöffnet".to_owned(), "Starte die Spotify-App".to_owned()),
+            };
+            let mut text = Column::new(text_x, inner.y, text_width, SPACING);
+            text.space(7.0);
+            let title = theme::fit(ui, &title, semibold(15.0), text_width);
+            label(ui, &mut text, &title, semibold(15.0), color::LABEL);
+            let sub = theme::fit(ui, &sub, regular(13.0), text_width);
+            label(ui, &mut text, &sub, regular(13.0), color::SECONDARY);
+            let height = cover.height().max(text.bottom - inner.y).max(ROW_MIN);
+            if spotify {
+                let rect = Rect::from_min_size(v2(inner.right() - 36.0, inner.y + (height - 36.0) / 2.0), v2(36.0, 36.0));
+                let tip = if playing { "Nur Musik pausieren" } else { "Nur Musik abspielen" };
+                let button = theme::play_button(ui, rect, "music", color::FILL, color::FILL_HOVER, color::LABEL, playing);
+                ui.tooltip(&button, tip);
+                if button.clicked {
+                    let command = self.core.lock().unwrap().toggle_music(now);
+                    self.send(command);
+                }
+            }
+            inner.next(height);
+        });
+        cards.space(10.0);
+        let hint = match space {
+            SpaceMode::Both => "Leertaste pausiert Timer und Musik",
+            SpaceMode::TimerOnly => "Leertaste pausiert nur den Timer",
+            SpaceMode::MusicOnly => "Leertaste pausiert nur die Musik",
+        };
+        label_centered(ui, &mut cards, hint, regular(12.0), color::SECONDARY);
+        let bottom_height = cards.bottom - bottom.top();
+
+        if (bottom_height - self.bottom_height).abs() > 0.5 || (timer_height - self.timer_height).abs() > 0.5 {
+            self.bottom_height = bottom_height;
+            self.timer_height = timer_height;
+            ui.discard = true;
+        }
+    }
+
+    // ---------------------------------------------------------------- Stats
+
+    fn stats_page(&mut self, ui: &mut Ui, area: Rect, now: Ms) {
+        let range = self.range;
+        let today = stats::study_day(now);
+        let (from, to) = bounds(range, today);
+        let (days, hours, top) = {
+            let core = self.core.lock().unwrap();
+            let open = core.running_since().map(|since| (since, now));
+            (
+                stats::per_day(&core.store.study, open),
+                stats::per_hour(&core.store.study, open, from, to),
+                stats::top(&core.store.listening, core.listening_now(now).as_ref(), from, to, 5),
+            )
+        };
+
+        let mut col = Column::new(area.left(), area.top(), area.width(), SPACING);
+        let chosen = theme::segmented(ui, col.next(32.0), &["Woche", "Monat", "Jahr"], range as usize);
+        self.range = [Range::Week, Range::Month, Range::Year][chosen];
+        col.space(12.0);
+        let scroll = Rect::from_min_max(v2(area.left(), col.y), area.max);
+
+        ui.scroll(id("stats"), scroll, |ui, top_y| {
+            let mut col = Column::new(scroll.left(), top_y, scroll.width(), SPACING);
+            let total: Ms = days.range(from..to).map(|(_, ms)| ms).sum();
+            let elapsed = ((today.min(to - Duration::days(1)) - from).num_days() + 1).max(1);
+            theme::card(ui, &mut col, |ui, inner| {
+                let title = match range {
+                    Range::Week => "Diese Woche",
+                    Range::Month => "Dieser Monat",
+                    Range::Year => "Dieses Jahr",
+                };
+                label(ui, inner, title, regular(13.0), color::SECONDARY);
+                label(ui, inner, &hours_minutes(total), semibold(28.0), color::LABEL);
+                label(ui, inner, &format!("Ø {} pro Tag", hours_minutes(total / elapsed)), regular(13.0), color::SECONDARY);
+                // The week view averages the full weeks before this one, from the first
+                // week studied in the last year (an old Clock session would otherwise
+                // spread the average over years); month and year average their own
+                // weeks so far, matching the line above.
+                let weekly = match range {
+                    Range::Week => days
+                        .range(from - Duration::weeks(52)..from)
+                        .next()
+                        .map(|(&first, _)| stats::per_week(&days, stats::monday(first), from)),
+                    Range::Month | Range::Year => Some(stats::per_week(&days, from, from + Duration::days(elapsed))),
+                };
+                if let Some(weekly) = weekly {
+                    label(ui, inner, &format!("Ø {} pro Woche", hours_minutes(weekly)), regular(13.0), color::SECONDARY);
+                }
+                inner.space(14.0);
+                match range {
+                    Range::Week => {
+                        let this: Vec<Ms> = (0..7).map(|i| days.get(&(from + Duration::days(i))).copied().unwrap_or(0)).collect();
+                        let last: Vec<Ms> = (0..7).map(|i| days.get(&(from - Duration::days(7 - i))).copied().unwrap_or(0)).collect();
+                        let labels = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+                        let today_index = (today - from).num_days() as usize;
+                        bars(ui, inner, "week", &this, Some(&last), &|i| Some(labels[i].to_owned()), Some(today_index));
+                        inner.space(8.0);
+                        legend(ui, inner);
+                    }
+                    Range::Month => {
+                        let n = (to - from).num_days() as usize;
+                        let values: Vec<Ms> = (0..n).map(|i| days.get(&(from + Duration::days(i as i64))).copied().unwrap_or(0)).collect();
+                        let today_index = (today - from).num_days() as usize;
+                        bars(ui, inner, "month", &values, None, &|i| [0, 7, 14, 21, 28].contains(&i).then(|| (i + 1).to_string()), Some(today_index));
+                    }
+                    Range::Year => {
+                        // One bar per month, like the year view in Apple Health.
+                        let months: Vec<Ms> = (1..=12)
+                            .map(|m| {
+                                let start = NaiveDate::from_ymd_opt(from.year(), m, 1).unwrap_or(from);
+                                days.range(start..stats::next_month(start)).map(|(_, ms)| ms).sum()
+                            })
+                            .collect();
+                        let initials = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
+                        bars(ui, inner, "year", &months, None, &|i| Some(initials[i].to_owned()), Some(today.month0() as usize));
+                    }
+                }
+            });
+
+            theme::section(ui, &mut col, "TAGESZEIT");
+            theme::card(ui, &mut col, |ui, inner| {
+                let total: Ms = hours.iter().sum();
+                if total == 0 {
+                    label(ui, inner, "Noch keine Lernzeit in diesem Zeitraum.", regular(15.0), color::SECONDARY);
+                } else {
+                    let peak = (0..24).max_by_key(|&h| hours[h] + hours[(h + 1) % 24]).unwrap_or(0);
+                    label(ui, inner, &format!("Am meisten zwischen {} und {} Uhr", peak, (peak + 2) % 24), regular(15.0), color::LABEL);
+                    inner.space(12.0);
+                    bars(ui, inner, "hours", &hours, None, &|i| (i % 6 == 0).then(|| format!("{i}")), None);
+                }
+            });
+
+            for (title, entries, empty_text) in [
+                ("SONGS", &top.songs, "Noch keine Songs beim Lernen."),
+                ("KÜNSTLER", &top.artists, "Noch keine Künstler beim Lernen."),
+                ("PODCASTS", &top.podcasts, "Noch keine Podcasts beim Lernen."),
+            ] {
+                theme::section(ui, &mut col, title);
+                theme::card(ui, &mut col, |ui, inner| {
+                    if entries.is_empty() {
+                        label(ui, inner, empty_text, regular(15.0), color::SECONDARY);
+                    }
+                    for (i, entry) in entries.iter().enumerate() {
+                        if i > 0 {
+                            inner.space(8.0);
+                            theme::separator(ui, inner, 52.0);
+                            inner.space(8.0);
+                        }
+                        self.entry_row(ui, inner, entry);
+                    }
+                });
+            }
+            col.space(16.0);
+            col.y
+        });
+    }
+
+    fn entry_row(&mut self, ui: &mut Ui, col: &mut Column, entry: &Entry) {
+        let cover = Rect::from_min_size(v2(col.x, col.y), v2(40.0, 40.0));
+        let image = self.cover(&entry.author, &entry.album);
+        theme::cover(ui, cover, image);
+        let text_x = cover.right() + SPACING_X + 12.0;
+        let minutes = hours_minutes(entry.ms);
+        let width = col.right() - text_x - ui.text_size(&minutes, regular(13.0)).x - 12.0;
+        let mut text = Column::new(text_x, col.y, width, SPACING);
+        if entry.subtitle.is_empty() {
+            text.space(10.0);
+        }
+        let title = theme::fit(ui, &entry.title, regular(15.0), width);
+        label(ui, &mut text, &title, regular(15.0), color::LABEL);
+        if !entry.subtitle.is_empty() {
+            let subtitle = theme::fit(ui, &entry.subtitle, regular(13.0), width);
+            label(ui, &mut text, &subtitle, regular(13.0), color::SECONDARY);
+        }
+        let height = cover.height().max(text.bottom - col.y).max(ROW_MIN);
+        ui.text(v2(col.right(), col.y + height / 2.0), Align::RIGHT_CENTER, &minutes, regular(13.0), color::SECONDARY);
+        col.next(height);
+    }
+
+    // ---------------------------------------------------------------- Settings
+
+    fn settings_page(&mut self, ui: &mut Ui, col: &mut Column) {
+        let mut core = self.core.lock().unwrap();
+        theme::section(ui, col, "LEERTASTE PAUSIERT");
+        theme::list(ui, col, |ui, list| {
+            let options = [
+                (SpaceMode::Both, "Timer und Musik"),
+                (SpaceMode::TimerOnly, "Nur den Timer"),
+                (SpaceMode::MusicOnly, "Nur die Musik"),
+            ];
+            for (i, (mode, label)) in options.into_iter().enumerate() {
+                let (rect, response) = theme::row(ui, list, ("space", i), i, options.len(), true);
+                ui.text(rect.left_center(), Align::LEFT_CENTER, label, regular(15.0), color::LABEL);
+                if core.store.settings.space == mode {
+                    theme::check(ui, rect.right_center(), color::ACCENT);
+                }
+                if response.clicked {
+                    core.store.settings.space = mode;
+                    core.store.save_settings();
+                }
+            }
+        });
+        theme::section(ui, col, "SPOTIFY");
+        theme::list(ui, col, |ui, list| {
+            let on = core.store.settings.spotify_pauses_timer;
+            if settings_switch(ui, list, 0, 1, "Spotify pausiert den Timer", on) {
+                core.set_spotify_pauses_timer(!on);
+            }
+        });
+        theme::section(ui, col, "ALLGEMEIN");
+        theme::list(ui, col, |ui, list| {
+            let show = !core.store.settings.hide_taskbar_timer;
+            if settings_switch(ui, list, 0, 3, "Timer in der Taskleiste", show) {
+                core.store.settings.hide_taskbar_timer = show;
+                core.store.save_settings();
+                self.waker.repaint();
+            }
+            let on = autostart::enabled();
+            if settings_switch(ui, list, 1, 3, "Mit Windows starten", on) {
+                autostart::set(!on);
+            }
+            let on = !core.store.settings.auto_update_off;
+            if settings_switch(ui, list, 2, 3, "Automatisch aktualisieren", on) {
+                core.store.settings.auto_update_off = on;
+                core.store.save_settings();
+            }
+        });
+        theme::section(ui, col, "SYNCHRONISIERUNG");
+        let sync = core.store.sync_state();
+        theme::list(ui, col, |ui, list| match sync {
+            SyncState::Unavailable => {
+                let (rect, _) = theme::row(ui, list, "onedrive", 0, 1, false);
+                ui.text(rect.left_center(), Align::LEFT_CENTER, "OneDrive nicht gefunden", regular(15.0), color::SECONDARY);
+            }
+            SyncState::Off | SyncState::On { .. } => {
+                let on = matches!(sync, SyncState::On { .. });
+                let count = if on { 2 } else { 1 };
+                if settings_switch(ui, list, 0, count, "Über OneDrive synchronisieren", on) {
+                    core.store.set_sync(!on);
+                    let _ = self.sync_wake.send(());
+                }
+                if let SyncState::On { devices } = sync {
+                    let (rect, _) = theme::row(ui, list, "devices", 1, count, false);
+                    ui.text(rect.left_center(), Align::LEFT_CENTER, "Geräte", regular(15.0), color::LABEL);
+                    ui.text(rect.right_center(), Align::RIGHT_CENTER, &devices.to_string(), regular(15.0), color::SECONDARY);
+                }
+            }
+        });
+        let dir = core.store.dir().to_path_buf();
+        drop(core);
+
+        theme::section(ui, col, "DATEN");
+        theme::list(ui, col, |ui, list| {
+            let (rect, response) = theme::row(ui, list, "folder", 0, 2, true);
+            ui.text(rect.left_center(), Align::LEFT_CENTER, "Datenordner öffnen", regular(15.0), color::LABEL);
+            theme::chevron(ui, rect.right_center());
+            if response.clicked {
+                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            }
+            let (rect, response) = theme::row(ui, list, "export", 1, 2, true);
+            ui.text(rect.left_center(), Align::LEFT_CENTER, "Als CSV exportieren", regular(15.0), color::LABEL);
+            theme::chevron(ui, rect.right_center());
+            if response.clicked {
+                let core = self.core.lock().unwrap();
+                let written = export::to_downloads(&core.store.study, &core.store.listening);
+                drop(core);
+                match written {
+                    // Explorer opens the Downloads folder with the export selected.
+                    Ok(path) => {
+                        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+                    }
+                    Err(e) => eprintln!("export: {e}"),
+                }
+            }
+        });
+        col.space(24.0);
+        label_centered(ui, col, concat!("Lernzeit ", env!("CARGO_PKG_VERSION")), regular(12.0), color::SECONDARY);
+    }
+}
+
+fn settings_switch(ui: &mut Ui, list: &mut Column, index: usize, count: usize, label: &str, on: bool) -> bool {
+    let (rect, _) = theme::row(ui, list, ("row", label), index, count, false);
+    ui.text(rect.left_center(), Align::LEFT_CENTER, label, regular(15.0), color::LABEL);
+    let knob = Rect::from_min_max(rect.right_center() - v2(51.0, 15.5), rect.right_center() + v2(0.0, 15.5));
+    theme::switch(ui, knob, ("switch", label), on).clicked
+}
+
+/// The days the range covers: `from` inclusive, `to` exclusive.
+fn bounds(range: Range, today: NaiveDate) -> (NaiveDate, NaiveDate) {
+    match range {
+        Range::Week => {
+            let monday = stats::monday(today);
+            (monday, monday + Duration::days(7))
+        }
+        Range::Month => (stats::first_of_month(today), stats::next_month(today)),
+        Range::Year => {
+            let first = NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap_or(today);
+            (first, NaiveDate::from_ymd_opt(today.year() + 1, 1, 1).unwrap_or(today))
+        }
+    }
+}
+
+/// The session time in thin, large digits. Every digit gets the same width, so the
+/// numbers do not shift as they change.
+fn big_clock(ui: &mut Ui, col: &mut Column, text: &str, running: bool) {
+    let font = light(68.0);
+    let digit = (0..10).map(|d| ui.text_size(&d.to_string(), font).x).fold(0.0, f32::max);
+    let colon = ui.text_size(":", font).x;
+    let width: f32 = text.chars().map(|c| if c == ':' { colon } else { digit }).sum();
+    let slot = col.next(80.0);
+    let ink = if running { color::LABEL } else { color::SECONDARY };
+    let mut x = slot.center().x - width / 2.0;
+    for c in text.chars() {
+        let w = if c == ':' { colon } else { digit };
+        ui.text(v2(x + w / 2.0, slot.center().y), Align::CENTER_CENTER, c.encode_utf8(&mut [0; 4]), font, ink);
+        x += w;
+    }
+}
+
+/// A bar chart. `ghost` draws faint bars behind, for the week before. `label` names
+/// some bars below the chart; `highlight` marks today.
+#[allow(clippy::too_many_arguments)]
+fn bars(ui: &mut Ui, col: &mut Column, key: &str, values: &[Ms], ghost: Option<&[Ms]>, label: &dyn Fn(usize) -> Option<String>, highlight: Option<usize>) {
+    let height = 140.0;
+    let rect = col.next(height + 22.0);
+    let response = ui.interact(id(("bars", key)), rect);
+    let chart = Rect::from_min_size(rect.min, v2(rect.width(), height));
+    let max = values.iter().chain(ghost.into_iter().flatten()).copied().max().unwrap_or(0);
+    // The scale rounds up to whole hours (or 15 minutes for short charts).
+    let step = if max <= 3_600_000 { 900_000 } else { 3_600_000 };
+    let top = ((max + step - 1) / step).max(1) * step;
+    ui.hline(chart.left(), chart.right(), chart.top(), color::SEPARATOR);
+    ui.hline(chart.left(), chart.right(), chart.bottom(), color::SEPARATOR);
+    ui.text(v2(chart.right(), chart.top() + 3.0), Align::RIGHT_TOP, &hours_minutes(top), regular(11.0), color::SECONDARY);
+
+    let n = values.len();
+    let slot = chart.width() / n as f32;
+    let bar_width = (slot * 0.56).clamp(2.0, 28.0);
+    let radius = (bar_width / 4.0).min(5.0).floor();
+    let bar = |i: usize, ms: Ms| {
+        let h = (ms as f32 / top as f32 * (height - 22.0)).max(if ms > 0 { 2.0 } else { 0.0 });
+        let x = chart.left() + slot * (i as f32 + 0.5);
+        Rect::from_min_max(v2(x - bar_width / 2.0, chart.bottom() - h), v2(x + bar_width / 2.0, chart.bottom()))
+    };
+    let mut hovered = None;
+    for i in 0..n {
+        if let Some(ghost) = ghost {
+            ui.rect(bar(i, ghost[i]), radius, color::FILL);
+        }
+        let ink = if highlight.is_some_and(|h| i > h) { color::TERTIARY } else { color::ACCENT };
+        ui.rect(bar(i, values[i]), radius, ink);
+        let x = chart.left() + slot * (i as f32 + 0.5);
+        if let Some(text) = label(i) {
+            let strong = highlight == Some(i);
+            let font = if strong { semibold(11.0) } else { regular(11.0) };
+            ui.text(v2(x, rect.bottom()), Align::CENTER_BOTTOM, &text, font, if strong { color::LABEL } else { color::SECONDARY });
+        }
+        if let (true, Some(pointer)) = (response.hovered, ui.input.pointer) {
+            if (pointer.x - x).abs() <= slot / 2.0 {
+                hovered = Some(i);
+            }
+        }
+    }
+    if let Some(i) = hovered {
+        let mut text = hours_minutes(values[i]);
+        if let Some(ghost) = ghost {
+            text += &format!("\nVorwoche: {}", hours_minutes(ghost[i]));
+        }
+        ui.tooltip(&response, text);
+    }
+}
+
+/// "■ Diese Woche  ■ Vorwoche" under the week chart.
+fn legend(ui: &mut Ui, col: &mut Column) {
+    // Measured: the row under the chart is 20 points tall.
+    let row = col.next(20.0);
+    let mut x = row.left();
+    for (ink, text) in [(color::ACCENT, "Diese Woche"), (color::FILL, "Vorwoche")] {
+        let square = Rect::from_min_size(v2(x, row.center().y - 5.0), v2(10.0, 10.0));
+        ui.rect(square, 3.0, ink);
+        x = square.right() + SPACING_X;
+        let label = ui.text(v2(x, row.center().y), Align::LEFT_CENTER, text, regular(12.0), color::SECONDARY);
+        x = label.right() + SPACING_X + 10.0;
+    }
+}

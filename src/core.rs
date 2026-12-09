@@ -163,7 +163,8 @@ impl Core {
     /// Today's study time on all devices, overlaps counted once.
     fn today(&self, now: Ms) -> Ms {
         let open = self.running_since().map(|since| (since, now));
-        crate::stats::per_day(&self.store.study, open).get(&crate::stats::study_day(now)).copied().unwrap_or(0)
+        let day = crate::stats::study_day(now);
+        crate::stats::studied(&self.store.study, open, day, day + chrono::Duration::days(1))
     }
 
     /// The song or podcast heard right now, as far as it has played, for the top lists.

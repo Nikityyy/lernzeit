@@ -21,7 +21,7 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WAIT_OBJECT_0};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
-use windows::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -35,8 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const FEED: &str = "https://api.github.com/repos/Nikityyy/lernzeit/releases/latest";
 const ASSET: &str = "Lernzeit.exe";
-/// Inno Setup's uninstall entry for Lernzeit, which also says where it is installed.
-const UNINSTALL: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{2A701653-C73D-4887-A903-07A7295AB5EF}_is1");
+/// Lernzeit's entry in "Apps & features", which also says where it is installed. The
+/// key name comes from the Inno Setup installer of earlier versions.
+pub const UNINSTALL: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{2A701653-C73D-4887-A903-07A7295AB5EF}_is1");
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long the new version may take to start before the old one takes over again.
@@ -335,8 +336,8 @@ pub fn signal_ready() {
     }
 }
 
-/// After any start: removes what an update left behind and keeps the version in the
-/// Windows app list current.
+/// After any start: removes what an update left behind and keeps the installation's
+/// entry in the Windows app list current.
 pub fn tidy_up() {
     std::thread::spawn(|| {
         let Ok(exe) = std::env::current_exe() else { return };
@@ -348,16 +349,13 @@ pub fn tidy_up() {
             }
             std::thread::sleep(Duration::from_secs(1));
         }
-        if installed_dir().is_some() && registry_string(UNINSTALL, w!("DisplayVersion")).is_some_and(|v| v != VERSION) {
-            let value: Vec<u16> = VERSION.encode_utf16().chain([0]).collect();
-            unsafe {
-                let _ = RegSetKeyValueW(HKEY_CURRENT_USER, UNINSTALL, w!("DisplayVersion"), REG_SZ.0, Some(value.as_ptr().cast()), (value.len() * 2) as u32);
-            }
+        if let Some(dir) = installed_dir() {
+            crate::install::refresh_registration(&dir, &exe);
         }
     });
 }
 
-fn registry_string(key: PCWSTR, name: PCWSTR) -> Option<String> {
+pub fn registry_string(key: PCWSTR, name: PCWSTR) -> Option<String> {
     let mut buffer = [0u16; 512];
     let mut size = (buffer.len() * 2) as u32;
     unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ, None, Some(buffer.as_mut_ptr().cast()), Some(&mut size)) }.ok().ok()?;
@@ -420,7 +418,8 @@ pub fn window_state(window: Option<HWND>) -> Option<Window> {
         } else {
             GetWindowRect(window, &mut outer).ok()?;
         }
-        // eframe places the outer frame and sizes the inside, so take the frame off.
+        // The window is placed by its outer frame and sized by its inside, so take the
+        // frame off.
         let mut frame = RECT::default();
         let style = WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32);
         let ex_style = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);

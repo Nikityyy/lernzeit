@@ -15,17 +15,41 @@ pub fn local(ms: Ms) -> DateTime<Local> {
 
 /// The study day `ms` belongs to.
 pub fn study_day(ms: Ms) -> NaiveDate {
-    (local(ms) - Duration::hours(DAY_STARTS_AT as i64)).date_naive()
+    // Local time is slow to work out on Windows and this runs for every stretch in
+    // the history, so start from the UTC date and correct it with the cached starts.
+    let mut day = DateTime::from_timestamp_millis(ms).map_or(NaiveDate::MIN, |t| t.date_naive());
+    while day > NaiveDate::MIN && ms < day_start(day) {
+        day = day.pred_opt().unwrap_or(day);
+    }
+    while day < NaiveDate::MAX && ms >= day_start(day.succ_opt().unwrap_or(day)) {
+        day = day.succ_opt().unwrap_or(day);
+    }
+    day
 }
 
 /// When `day` begins (04:00 local), in ms.
-fn day_start(day: NaiveDate) -> Ms {
-    let naive = day.and_hms_opt(DAY_STARTS_AT, 0, 0).unwrap_or_default();
-    Local.from_local_datetime(&naive).earliest().map_or(0, |t| t.timestamp_millis())
+pub fn day_start(day: NaiveDate) -> Ms {
+    thread_local! {
+        static STARTS: std::cell::RefCell<HashMap<NaiveDate, Ms>> = Default::default();
+    }
+    STARTS.with_borrow_mut(|starts| {
+        *starts.entry(day).or_insert_with(|| {
+            let naive = day.and_hms_opt(DAY_STARTS_AT, 0, 0).unwrap_or_default();
+            Local.from_local_datetime(&naive).earliest().map_or(0, |t| t.timestamp_millis())
+        })
+    })
 }
 
 pub fn monday(day: NaiveDate) -> NaiveDate {
     day - Duration::days(day.weekday().num_days_from_monday() as i64)
+}
+
+/// Milliseconds studied on the days `from..to`. Unlike [`per_day`], this looks only at
+/// the stretches in that time, so it stays cheap enough to run every frame.
+pub fn studied(study: &[Study], open: Option<(Ms, Ms)>, from: NaiveDate, to: NaiveDate) -> Ms {
+    let (from, to) = (day_start(from), day_start(to));
+    let inside: Vec<Study> = study.iter().filter(|s| s.end > from && s.start < to).copied().collect();
+    spans(&inside, open).into_iter().map(|(start, end)| (end.min(to) - start.max(from)).max(0)).sum()
 }
 
 /// Milliseconds studied on each day, with stretches split at 04:00.
@@ -216,6 +240,30 @@ mod tests {
         let h = per_hour(&study, open, d, d + Duration::days(1));
         assert_eq!((h[10], h[11]), (60 * 60_000, 60 * 60_000));
         assert_eq!(per_day(&[s(10, 0, 11, 0), s(12, 0, 13, 0)], None)[&d], 120 * 60_000, "gaps stay gaps");
+    }
+
+    #[test]
+    fn study_days_across_the_year() {
+        // Every 37 minutes through 2026, both clock changes included: the day changes
+        // when the wall clock shows 04:00.
+        let mut ms = at(2026, 1, 1, 0, 0);
+        while ms < at(2027, 1, 1, 0, 0) {
+            assert_eq!(study_day(ms), (local(ms).naive_local() - Duration::hours(4)).date(), "at {ms}");
+            ms += 37 * 60_000;
+        }
+    }
+
+    #[test]
+    fn studied_matches_the_days() {
+        let s = |d0, h0, d1, h1| Study { start: at(2026, 11, d0, h0, 0), end: at(2026, 11, d1, h1, 0), imported: false };
+        // Across 04:00, overlapping, and outside the range.
+        let study = [s(16, 23, 17, 5), s(17, 3, 17, 6), s(17, 20, 17, 21), s(19, 10, 19, 11)];
+        let open = Some((at(2026, 11, 18, 2, 0), at(2026, 11, 18, 4, 30)));
+        let d = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        let days = per_day(&study, open);
+        assert_eq!(studied(&study, open, d(17), d(18)), days[&d(17)]);
+        assert_eq!(studied(&study, open, d(16), d(19)), days.range(d(16)..d(19)).map(|(_, ms)| ms).sum::<Ms>());
+        assert_eq!(studied(&study, None, d(20), d(21)), 0);
     }
 
     #[test]
