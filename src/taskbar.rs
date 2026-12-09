@@ -28,6 +28,8 @@ struct Drag {
     offset: Cell<i32>,
     max_offset: Cell<i32>,
     dpi: Cell<i32>,
+    /// Where the window sits at offset 0, in the taskbar's client coordinates.
+    origin: Cell<(i32, i32)>,
     changed: Cell<bool>,
     ctx: egui::Context,
 }
@@ -48,7 +50,7 @@ impl TaskbarTimer {
             let registered = RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
                 lpszClassName: w!("LernzeitTaskbarTimer"),
-                hCursor: LoadCursorW(None, IDC_SIZEWE).unwrap_or_default(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 hInstance: instance,
                 ..Default::default()
             });
@@ -65,6 +67,7 @@ impl TaskbarTimer {
                 offset: Cell::new(0),
                 max_offset: Cell::new(0),
                 dpi: Cell::new(96),
+                origin: Cell::new((0, 0)),
                 changed: Cell::new(false),
                 ctx,
             }),
@@ -82,8 +85,8 @@ impl TaskbarTimer {
             self.close();
             return;
         }
-        let moving = self.drag.update();
-        self.drag.ctx.request_repaint_after(std::time::Duration::from_millis(if moving { 16 } else { 500 }));
+        let moving = self.drag.start.get().is_some();
+        self.drag.ctx.request_repaint_after(std::time::Duration::from_millis(500));
         let instant = std::time::Instant::now();
         if !moving && self.update_at.is_some_and(|last| instant.duration_since(last).as_millis() < 100) {
             return;
@@ -109,6 +112,7 @@ impl TaskbarTimer {
         self.drag.offset.set(offset);
         self.drag.max_offset.set(max_offset);
         self.drag.dpi.set(dpi);
+        self.drag.origin.set((area.right - width, (area.top + area.bottom - height) / 2));
         let x = area.right - width - scale(offset);
         let y = (area.top + area.bottom - height) / 2;
         let pause = if matches!(run, Run::Paused { .. }) {
@@ -152,7 +156,7 @@ impl TaskbarTimer {
         }
     }
 
-    fn close(&mut self) {
+    pub fn close(&mut self) {
         if !self.window.is_invalid() {
             unsafe { let _ = DestroyWindow(self.window); }
             self.window = HWND::default();
@@ -168,22 +172,33 @@ impl Drop for TaskbarTimer {
     }
 }
 
+/// The timer that follows the pointer while dragging.
+const DRAG_TIMER: usize = 1;
+
 impl Drag {
-    fn update(&self) -> bool {
-        let Some((x, offset)) = self.start.get() else { return false };
-        let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
-            let moved = offset + (x - cursor.x) * 96 / self.dpi.get();
-            self.offset.set(moved.clamp(0, self.max_offset.get()));
-        }
+    /// Follows the pointer right here rather than in the app's frames, which come
+    /// slowly while the window is hidden.
+    unsafe fn step(&self, window: HWND) {
+        let Some((x, offset)) = self.start.get() else { return };
         // The taskbar owns the foreground while dragging, so this child cannot
         // capture the pointer after it leaves the text.
-        if unsafe { GetAsyncKeyState(VK_LBUTTON.0.into()) } >= 0 {
+        if GetAsyncKeyState(VK_LBUTTON.0.into()) >= 0 {
+            let _ = KillTimer(Some(window), DRAG_TIMER);
             self.start.set(None);
             self.changed.set(offset != self.offset.get());
             self.ctx.request_repaint();
+            return;
         }
-        true
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_ok() {
+            let moved = (offset + (x - cursor.x) * 96 / self.dpi.get()).clamp(0, self.max_offset.get());
+            if moved != self.offset.get() {
+                self.offset.set(moved);
+                let (left, top) = self.origin.get();
+                let _ = SetWindowPos(window, Some(HWND_TOP), left - (moved * self.dpi.get() + 48) / 96, top, 0, 0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+            }
+        }
     }
 }
 
@@ -313,6 +328,8 @@ unsafe fn paint(window: HWND, surface: &Surface) -> bool {
         pixels[..centered].fill(0);
         pixels[end..].fill(0);
     }
+    let grab_from = if surface.pause > 0 { text_x - scale(13) } else { text_x } - scale(2);
+    let grab = grab_from..text_x + extent.cx + scale(2);
     for (i, pixel) in pixels.iter_mut().enumerate() {
         let x = i as i32 % width;
         let y = i as i32 / width;
@@ -324,6 +341,10 @@ unsafe fn paint(window: HWND, surface: &Surface) -> bool {
         } else {
             *pixel & 255
         };
+        // Windows passes clicks through fully transparent pixels of a layered window, so
+        // the timer could be grabbed only on the strokes of its digits. Alpha 1 is
+        // invisible but makes the whole time grabbable, not the empty space beside it.
+        let alpha = if grab.contains(&x) { alpha.max(1) } else { alpha };
         let shade = u32::from(surface.shade) * alpha / 255;
         *pixel = (alpha << 24) | (shade * 0x010101);
     }
@@ -350,7 +371,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONDOWN if GetCursorPos(&mut cursor).is_ok() => {
                 drag.start.set(Some((cursor.x, drag.offset.get())));
-                drag.ctx.request_repaint();
+                SetTimer(Some(window), DRAG_TIMER, USER_TIMER_MINIMUM, None);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE | WM_TIMER => {
+                drag.step(window);
                 return LRESULT(0);
             }
             _ => {}

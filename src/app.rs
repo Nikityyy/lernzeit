@@ -6,7 +6,8 @@ use crate::stats::{self, clock, hours_minutes, Entry};
 use crate::store::{Ms, SpaceMode, SyncState};
 use crate::taskbar::TaskbarTimer;
 use crate::theme::{self, regular, semibold, Theme};
-use crate::{autostart, tray};
+use crate::update::{self, Updater};
+use crate::{autostart, export, tray};
 use chrono::{Datelike, Duration, NaiveDate};
 use eframe::egui::{self, Align2, Color32, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::collections::HashMap;
@@ -48,10 +49,13 @@ pub struct App {
     restore_listener: Option<std::thread::JoinHandle<()>>,
     /// Asks the sync thread to read the other devices now.
     sync_wake: std::sync::mpsc::Sender<()>,
+    updater: Updater,
+    /// eframe shows the window after its first frame, even when started for the tray.
+    start_hidden: bool,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, core: Arc<Mutex<Core>>, restore_event: HANDLE) -> Self {
+    pub fn new(cc: &eframe::CreationContext, core: Arc<Mutex<Core>>, restore_event: HANDLE, handover: Option<update::Handover>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let remote = crate::spotify::start(core.clone(), move || ctx.request_repaint());
@@ -60,7 +64,7 @@ impl App {
         let restore_context = cc.egui_ctx.clone();
         let restore_quitting = quitting.clone();
         let restore_listener = std::thread::spawn(move || {
-            let Ok(event) = (unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, crate::RESTORE_EVENT) }) else {
+            let Ok(event) = (unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &crate::restore_event_name()) }) else {
                 return;
             };
             loop {
@@ -86,12 +90,21 @@ impl App {
                 },
             )
         });
+        let (update_core, update_context) = (core.clone(), cc.egui_ctx.clone());
+        let updater = Updater::start(
+            move || !update_core.lock().unwrap().store.settings.auto_update_off,
+            move || update_context.request_repaint(),
+        );
+        if handover.and_then(|h| h.window).is_some_and(|w| w.minimized) {
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        let (page, range) = handover.map_or((0, 0), |h| (h.page, h.range));
         Self {
             core,
             remote,
-            page: Page::Timer,
+            page: [Page::Timer, Page::Stats, Page::Settings].get(page as usize).copied().unwrap_or(Page::Timer),
             back_to: Page::Timer,
-            range: Range::Week,
+            range: [Range::Week, Range::Month, Range::Year].get(range as usize).copied().unwrap_or(Range::Week),
             covers: HashMap::new(),
             quitting,
             tray,
@@ -103,6 +116,41 @@ impl App {
             restore_event,
             restore_listener: Some(restore_listener),
             sync_wake,
+            updater,
+            start_hidden: std::env::args().any(|a| a == "--hidden"),
+        }
+    }
+
+    /// Swaps in a downloaded update once nobody would notice, handing the running timer
+    /// to the new version.
+    fn update_when_quiet(&mut self, ctx: &egui::Context, now: Ms) {
+        let Some(staged) = self.updater.staged() else { return };
+        // Look again in a few seconds, as nothing else may wake the window.
+        ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        let window = update::own_window();
+        if !update::quiet_moment(window) {
+            return;
+        }
+        // Holding the lock keeps the Spotify and sync threads from writing anything
+        // after the state is handed over.
+        let mut core = self.core.lock().unwrap();
+        let handover = update::Handover {
+            core: core.hand_over(now),
+            window: update::window_state(window),
+            page: self.page as u8,
+            range: self.range as u8,
+        };
+        match update::hand_over(&staged, &handover, core.store.dir()) {
+            Ok(()) => {
+                self.tray.remove();
+                self.taskbar_timer.close();
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("update: {e}");
+                core.keep_running(now);
+                self.updater.discard();
+            }
         }
     }
 
@@ -132,6 +180,10 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = now();
 
+        // Applied right after eframe shows the window, before it reaches the screen.
+        if std::mem::take(&mut self.start_hidden) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         // Closing the window keeps Lernzeit running in the tray.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -161,6 +213,7 @@ impl eframe::App for App {
             self.tray.set_tooltip(&tooltip);
             self.tooltip = tooltip;
         }
+        self.update_when_quiet(ctx, now);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -265,7 +318,8 @@ impl App {
         timer.add_space(8.0);
         // Always takes its space, so the layout stays still when it appears.
         let (rect, response) = timer.allocate_exact_size(Vec2::new(120.0, 28.0), Sense::click());
-        if run != Run::Stopped {
+        // Also while stopped with today's time from another device on the clock.
+        if run != Run::Stopped || session > 0 {
             let color = if response.hovered() { t.label } else { t.secondary };
             timer.painter().text(rect.center(), Align2::CENTER_CENTER, "Beenden", regular(15.0), color);
             if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -339,7 +393,7 @@ impl App {
             today = stats::study_day(now);
             let (from, to) = bounds(range, today);
             hours_from_to = stats::per_hour(&core.store.study, open, from, to);
-            top = stats::top(&core.store.listening, from, to, 5);
+            top = stats::top(&core.store.listening, core.listening_now(now).as_ref(), from, to, 5);
             year_days = (from, to);
         }
         let (from, to) = year_days;
@@ -361,6 +415,20 @@ impl App {
                 ui.label(egui::RichText::new(title).font(regular(13.0)).color(t.secondary));
                 ui.label(egui::RichText::new(hours_minutes(total)).font(semibold(28.0)).color(t.label));
                 ui.label(egui::RichText::new(format!("Ø {} pro Tag", hours_minutes(total / elapsed))).font(regular(13.0)).color(t.secondary));
+                // The week view averages the full weeks before this one, from the first
+                // week studied in the last year (an old Clock session would otherwise
+                // spread the average over years); month and year average their own
+                // weeks so far, matching the line above.
+                let weekly = match range {
+                    Range::Week => days
+                        .range(from - Duration::weeks(52)..from)
+                        .next()
+                        .map(|(&first, _)| stats::per_week(&days, stats::monday(first), from)),
+                    Range::Month | Range::Year => Some(stats::per_week(&days, from, from + Duration::days(elapsed))),
+                };
+                if let Some(weekly) = weekly {
+                    ui.label(egui::RichText::new(format!("Ø {} pro Woche", hours_minutes(weekly))).font(regular(13.0)).color(t.secondary));
+                }
                 ui.add_space(14.0);
                 match range {
                     Range::Week => {
@@ -484,14 +552,19 @@ impl App {
         theme::section(ui, t, "ALLGEMEIN");
         theme::list(ui, t, |ui| {
             let show = !core.store.settings.hide_taskbar_timer;
-            if settings_switch(ui, t, 0, 2, "Timer in der Taskleiste", show) {
+            if settings_switch(ui, t, 0, 3, "Timer in der Taskleiste", show) {
                 core.store.settings.hide_taskbar_timer = show;
                 core.store.save_settings();
                 ui.ctx().request_repaint();
             }
             let on = autostart::enabled();
-            if settings_switch(ui, t, 1, 2, "Mit Windows starten", on) {
+            if settings_switch(ui, t, 1, 3, "Mit Windows starten", on) {
                 autostart::set(!on);
+            }
+            let on = !core.store.settings.auto_update_off;
+            if settings_switch(ui, t, 2, 3, "Automatisch aktualisieren", on) {
+                core.store.settings.auto_update_off = on;
+                core.store.save_settings();
             }
         });
         theme::section(ui, t, "SYNCHRONISIERUNG");
@@ -520,11 +593,26 @@ impl App {
 
         theme::section(ui, t, "DATEN");
         theme::list(ui, t, |ui| {
-            let (rect, response) = theme::row(ui, t, 0, 1, Sense::click());
+            let (rect, response) = theme::row(ui, t, 0, 2, Sense::click());
             ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, "Datenordner öffnen", regular(15.0), t.label);
             theme::chevron(ui, t, rect.right_center());
             if response.clicked() {
                 let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            }
+            let (rect, response) = theme::row(ui, t, 1, 2, Sense::click());
+            ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, "Als CSV exportieren", regular(15.0), t.label);
+            theme::chevron(ui, t, rect.right_center());
+            if response.clicked() {
+                let core = self.core.lock().unwrap();
+                let written = export::to_downloads(&core.store.study, &core.store.listening);
+                drop(core);
+                match written {
+                    // Explorer opens the Downloads folder with the export selected.
+                    Ok(path) => {
+                        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+                    }
+                    Err(e) => eprintln!("export: {e}"),
+                }
             }
         });
         ui.add_space(24.0);

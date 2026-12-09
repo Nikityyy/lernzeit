@@ -15,7 +15,7 @@ The app is in German.
 
 Windows 10 or 11 (64-bit). Download the latest `Lernzeit-Setup` from the [releases page](https://github.com/Nikityyy/lernzeit/releases/latest) and open it. It installs for your Windows account, adds Lernzeit to the Start menu, and offers a desktop shortcut. It needs no admin password or internet connection.
 
-To update, quit Lernzeit from its tray menu and run the newer installer. Your history stays in `%APPDATA%\Lernzeit`. Uninstalling removes the app and shortcuts but keeps that history.
+Lernzeit updates itself. It checks for a new release at launch and then every hour, downloads it in the background and verifies its SHA-256 checksum. It swaps the new version in when you are not using the window. A running timer carries on without a gap, and the window reopens where it was. **Automatisch aktualisieren** in Settings turns this off. Then, or to update from 0.1.6 or older, quit Lernzeit from its tray menu and run the newer installer. Your history stays in `%APPDATA%\Lernzeit`. Uninstalling removes the app and shortcuts but keeps that history.
 
 The installer is not code-signed yet, so Windows may show an unknown-publisher or SmartScreen warning. The release includes a SHA-256 checksum. `Lernzeit.exe` is also available if you prefer to run it without installing.
 
@@ -29,6 +29,7 @@ Press the red button or the space bar to start a session. Lernzeit never starts 
 - **Taskbar timer**: see elapsed study time beside the notification area on the primary display. Drag the timer horizontally to move it. **Timer in der Taskleiste** in Settings controls visibility.
 - **Space bar**: in Settings you choose what it pauses: the timer and the music, only the timer (the music keeps playing), or only the music.
 - **Closing the window** keeps Lernzeit in the tray. Quit it from the tray menu.
+- **Statistics**: per week, month and year, with the average per day and per week. **Als CSV exportieren** in Settings saves your sessions and music as two CSV files in Downloads, ready for Excel.
 - **Several PCs**: if OneDrive is set up, Lernzeit shares your history between all PCs signed in to the same OneDrive, with no account or setup. Settings shows how many devices take part, and **Über OneDrive synchronisieren** turns it off.
 
 A study day ends at 4:00 in the morning, so a session past midnight counts for the day you started it. Spotify Free ads are not counted as music.

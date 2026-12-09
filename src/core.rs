@@ -7,15 +7,16 @@
 //! - Music heard while the timer runs goes into the listening stats.
 
 use crate::store::{Kind, Listen, Ms, SpaceMode, Store, Study};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Run {
     Stopped,
     Running { since: Ms },
     Paused { by: PausedBy },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PausedBy {
     You,
     Spotify,
@@ -59,6 +60,14 @@ pub fn cover_key(author: &str, album: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// The timer's state, handed from one version to the next during an update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub run: Run,
+    pub session_before: Ms,
+    pub whole_day: bool,
+}
+
 /// A request for the Spotify thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -79,6 +88,9 @@ pub struct Core {
     expect: Option<(bool, Ms)>,
     listening: Option<(Track, Ms)>,
     last_mark: Ms,
+    /// The timer shows all of today's study time, from every device, instead of a
+    /// session of its own. Set at launch, cleared by "Beenden".
+    whole_day: bool,
 }
 
 impl Core {
@@ -93,12 +105,78 @@ impl Core {
             expect: None,
             listening: None,
             last_mark: 0,
+            whole_day: false,
         }
     }
 
-    /// Study time of the current session.
+    /// After a restart, the timer continues from what was studied today, and goes on
+    /// showing today's time: sessions from other devices add to it as they arrive, and at
+    /// 04:00 it starts again from the new day's time.
+    pub fn continue_today(&mut self, now: Ms) {
+        if self.run == Run::Stopped {
+            self.whole_day = true;
+            if self.today(now) > 0 {
+                self.run = Run::Paused { by: PausedBy::You };
+            }
+        }
+    }
+
+    /// Hands the timer to a new version of Lernzeit. The running stretch stays open, as
+    /// the new version continues it; the song playing now is saved up to `now`, and the
+    /// new version starts a new piece of it.
+    pub fn hand_over(&mut self, now: Ms) -> Snapshot {
+        // With the timer counted as stopped for a moment, the open song closes.
+        let run = std::mem::replace(&mut self.run, Run::Stopped);
+        self.sync_listening(now);
+        self.run = run;
+        self.store.clear_running();
+        Snapshot { run: self.run, session_before: self.session_before, whole_day: self.whole_day }
+    }
+
+    /// Undoes `hand_over` when the new version did not start.
+    pub fn keep_running(&mut self, now: Ms) {
+        if let Some(since) = self.running_since() {
+            self.store.mark_running(since, now);
+        }
+        self.sync_listening(now);
+    }
+
+    /// Continues where the previous version left off.
+    pub fn take_over(&mut self, snapshot: Snapshot, now: Ms) {
+        self.run = snapshot.run;
+        self.session_before = snapshot.session_before;
+        self.whole_day = snapshot.whole_day;
+        if let Some(since) = self.running_since() {
+            self.last_mark = now;
+            self.store.mark_running(since, now);
+        }
+    }
+
+    /// Study time of the current session, or of today when continuing the day.
     pub fn session(&self, now: Ms) -> Ms {
+        if self.whole_day {
+            return self.today(now);
+        }
         self.session_before + self.running_since().map_or(0, |since| now - since)
+    }
+
+    /// Today's study time on all devices, overlaps counted once.
+    fn today(&self, now: Ms) -> Ms {
+        let open = self.running_since().map(|since| (since, now));
+        crate::stats::per_day(&self.store.study, open).get(&crate::stats::study_day(now)).copied().unwrap_or(0)
+    }
+
+    /// The song or podcast heard right now, as far as it has played, for the top lists.
+    pub fn listening_now(&self, now: Ms) -> Option<Listen> {
+        let (track, start) = self.listening.as_ref()?;
+        Some(Listen {
+            start: *start,
+            end: now.max(*start),
+            kind: track.kind()?,
+            artist: track.author().to_owned(),
+            album: track.album.clone(),
+            title: track.title.clone(),
+        })
     }
 
     pub fn running_since(&self) -> Option<Ms> {
@@ -146,6 +224,7 @@ impl Core {
         }
         self.run = Run::Stopped;
         self.session_before = 0;
+        self.whole_day = false;
         self.sync_listening(now);
     }
 
@@ -257,6 +336,89 @@ mod tests {
 
     fn song(title: &str) -> Option<Track> {
         Some(Track { title: title.into(), artist: "Artist".into(), album: "Album".into() })
+    }
+
+    #[test]
+    fn a_restart_continues_from_todays_study_time() {
+        use chrono::TimeZone;
+        // Noon local time, far from the 04:00 day boundary in every time zone.
+        let day = chrono::Local.with_ymd_and_hms(2026, 11, 17, 12, 0, 0).unwrap().timestamp_millis();
+        let mut c = core();
+        c.store.add_study(Study { start: day - 86_400_000, end: day - 86_340_000, imported: false });
+        c.store.add_study(Study { start: day, end: day + 600_000, imported: false });
+        c.store.add_study(Study { start: day + 900_000, end: day + 1_200_000, imported: false });
+        let now = day + 3_600_000;
+        c.continue_today(now);
+        assert_eq!(c.run, Run::Paused { by: PausedBy::You });
+        assert_eq!(c.session(now), 900_000, "only today's stretches");
+        c.toggle(now);
+        assert_eq!(c.session(now + 60_000), 960_000);
+        // The other device's session arrives: 10 new minutes, 1 of them overlapping ours.
+        c.store.set_others_for_test(vec![Study { start: now - 540_000, end: now + 60_000, imported: false }]);
+        assert_eq!(c.session(now + 60_000), 960_000 + 540_000);
+        c.toggle(now + 60_000);
+        assert_eq!(c.session(day + 86_400_000 + 3_600_000), 0, "a paused timer starts the new day at its own time");
+        c.stop(now + 60_000);
+        assert_eq!(c.session(now + 60_000), 0, "ending the session starts the next one at zero");
+        c.toggle(now + 120_000);
+        assert_eq!(c.session(now + 180_000), 60_000);
+
+        let mut fresh = core();
+        fresh.continue_today(now);
+        assert_eq!(fresh.run, Run::Stopped, "nothing studied today");
+        fresh.store.set_others_for_test(vec![Study { start: day, end: day + 300_000, imported: false }]);
+        assert_eq!(fresh.session(now), 300_000, "time from the other device shows once it arrives");
+    }
+
+    #[test]
+    fn an_update_continues_the_running_session() {
+        let dir = crate::store::test_dir();
+        let mut old = Core::new(Store::open_at(dir.clone()));
+        old.spotify_found = true;
+        old.spotify_track(song("Halfway"), 0);
+        old.spotify_playing(true, 0);
+        old.toggle(10_000);
+        old.tick(50_000);
+        let snapshot = old.hand_over(60_000);
+        assert_eq!(old.store.listening.len(), 1, "the song so far is saved");
+        assert_eq!((old.store.listening[0].start, old.store.listening[0].end), (10_000, 60_000));
+        drop(old);
+
+        // The new version opens the same data and must not close the open stretch.
+        let mut new = Core::new(Store::open_at(dir));
+        assert!(new.store.study.is_empty());
+        new.take_over(snapshot, 61_000);
+        assert_eq!(new.run, Run::Running { since: 10_000 });
+        assert_eq!(new.session(70_000), 60_000);
+        new.toggle(70_000);
+        assert_eq!(new.store.study, vec![Study { start: 10_000, end: 70_000, imported: false }], "one unbroken stretch");
+    }
+
+    #[test]
+    fn a_failed_update_keeps_the_session() {
+        let mut c = core();
+        c.spotify_track(song("Halfway"), 0);
+        c.spotify_playing(true, 0);
+        c.toggle(0);
+        c.hand_over(30_000);
+        c.keep_running(30_000);
+        assert_eq!(c.listening_now(40_000).map(|l| l.start), Some(30_000), "the song carries on");
+        c.toggle(60_000);
+        assert_eq!(c.store.study, vec![Study { start: 0, end: 60_000, imported: false }]);
+    }
+
+    #[test]
+    fn the_song_playing_now_counts_in_the_top_lists() {
+        let mut c = core();
+        c.spotify_track(song("Halfway"), 0);
+        c.spotify_playing(true, 0);
+        c.toggle(0);
+        let now = c.listening_now(90_000).unwrap();
+        assert_eq!((now.title.as_str(), now.start, now.end), ("Halfway", 0, 90_000));
+        c.spotify_track(song("Next"), 90_000);
+        assert_eq!(c.store.listening.len(), 1, "a skipped song is kept with the part that played");
+        c.toggle(100_000);
+        assert!(c.listening_now(110_000).is_none(), "nothing counts while paused");
     }
 
     #[test]

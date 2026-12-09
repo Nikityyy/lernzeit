@@ -65,6 +65,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"
 [InstallDelete]
 Type: files; Name: "{userdesktop}\Lernzeit.lnk"; Tasks: not desktopicon
 
+[UninstallDelete]
+; Left over when an automatic update could not finish.
+Type: files; Name: "{app}\Lernzeit.new.exe"
+Type: files; Name: "{app}\Lernzeit.old.exe"
+
 [Files]
 Source: "..\target\release\lernzeit.exe"; DestDir: "{app}"; DestName: "Lernzeit.exe"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

@@ -56,6 +56,11 @@ impl Tray {
         Self { icon }
     }
 
+    /// Takes the icon out of the tray, for quitting without running the normal exit.
+    pub fn remove(&mut self) {
+        self.icon = None;
+    }
+
     pub fn set_tooltip(&self, text: &str) {
         if let Some(icon) = &self.icon {
             let _ = icon.set_tooltip(Some(text));

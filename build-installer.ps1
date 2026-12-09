@@ -23,9 +23,14 @@ try {
     & $Iscc "/DAppVersion=$version" installer\lernzeit.iss
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
     $output = Join-Path $PSScriptRoot "target\installer\Lernzeit-Setup-$version.exe"
-    $hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $([IO.Path]::GetFileName($output))" | Set-Content -Encoding ascii "$output.sha256"
-    Write-Output $output
+    # The plain exe is what installed copies download to update themselves.
+    $exe = Join-Path $PSScriptRoot 'target\installer\Lernzeit.exe'
+    Copy-Item -LiteralPath 'target\release\lernzeit.exe' -Destination $exe -Force
+    foreach ($file in $output, $exe) {
+        $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $([IO.Path]::GetFileName($file))" | Set-Content -Encoding ascii "$file.sha256"
+    }
+    Write-Output $output, $exe
 } finally {
     Pop-Location
 }

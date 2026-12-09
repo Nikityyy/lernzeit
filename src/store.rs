@@ -68,6 +68,7 @@ pub struct Settings {
     pub hide_taskbar_timer: bool,
     pub taskbar_timer_offset: i32,
     pub sync_off: bool,
+    pub auto_update_off: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -221,6 +222,13 @@ impl Store {
             return;
         }
         self.others = others;
+        self.merge();
+    }
+
+    /// Stands in for a read of the other devices, without a shared folder.
+    #[cfg(test)]
+    pub fn set_others_for_test(&mut self, study: Vec<Study>) {
+        self.others.study = study;
         self.merge();
     }
 

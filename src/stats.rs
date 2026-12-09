@@ -80,7 +80,8 @@ pub struct Top {
 }
 
 /// The songs, artists and podcasts heard most on days in `from..to`, `n` of each.
-pub fn top(listening: &[Listen], from: NaiveDate, to: NaiveDate, n: usize) -> Top {
+/// `open` is the song or podcast playing now.
+pub fn top(listening: &[Listen], open: Option<&Listen>, from: NaiveDate, to: NaiveDate, n: usize) -> Top {
     let (from, to) = (day_start(from), day_start(to));
     let mut songs: HashMap<(&str, &str), Entry> = HashMap::new();
     let mut artists: HashMap<&str, Entry> = HashMap::new();
@@ -92,7 +93,7 @@ pub fn top(listening: &[Listen], from: NaiveDate, to: NaiveDate, n: usize) -> To
         album: l.album.clone(),
         ms: 0,
     };
-    for l in listening {
+    for l in listening.iter().chain(open) {
         let ms = l.end.min(to) - l.start.max(from);
         if ms <= 0 {
             continue;
@@ -116,6 +117,15 @@ pub fn top(listening: &[Listen], from: NaiveDate, to: NaiveDate, n: usize) -> To
         artists: sorted(artists.into_values().collect()),
         podcasts: sorted(podcasts.into_values().collect()),
     }
+}
+
+/// The average study time per week over the days `from..to`.
+pub fn per_week(days: &BTreeMap<NaiveDate, Ms>, from: NaiveDate, to: NaiveDate) -> Ms {
+    let n = (to - from).num_days();
+    if n <= 0 {
+        return 0;
+    }
+    days.range(from..to).map(|(_, ms)| ms).sum::<Ms>() * 7 / n
 }
 
 /// The time covered by the stretches and the open one, oldest first. Stretches that
@@ -206,6 +216,15 @@ mod tests {
         let h = per_hour(&study, open, d, d + Duration::days(1));
         assert_eq!((h[10], h[11]), (60 * 60_000, 60 * 60_000));
         assert_eq!(per_day(&[s(10, 0, 11, 0), s(12, 0, 13, 0)], None)[&d], 120 * 60_000, "gaps stay gaps");
+    }
+
+    #[test]
+    fn averages_per_week() {
+        let d = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        let days: BTreeMap<_, _> = [(d(2), 3_600_000), (d(10), 7_200_000)].into();
+        // Two weeks from Monday the 2nd: 3 hours in all, 1.5 per week.
+        assert_eq!(per_week(&days, d(2), d(16)), 5_400_000);
+        assert_eq!(per_week(&days, d(16), d(16)), 0);
     }
 
     #[test]

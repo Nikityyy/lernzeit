@@ -27,9 +27,10 @@ pub fn set(on: bool) {
     }
 }
 
-/// Keeps the startup entry pointing at this exe if it was moved.
+/// Keeps the startup entry pointing at this exe if it was moved. A test run with its own
+/// `LERNZEIT_HOME` leaves the real entry alone.
 pub fn refresh() {
-    if enabled() {
+    if enabled() && std::env::var_os("LERNZEIT_HOME").is_none() {
         set(true);
     }
 }
