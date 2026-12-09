@@ -1,4 +1,4 @@
-//! A small immediate-mode toolkit: each frame the app lays out its widgets from the
+﻿//! A small immediate-mode toolkit: each frame the app lays out its widgets from the
 //! top, collects what to draw and reacts to the pointer. It keeps the few things that
 //! outlive a frame (animations, tooltips, scroll positions) in [`State`].
 
@@ -73,10 +73,6 @@ struct Animation {
 #[derive(Default)]
 struct Scroll {
     offset: f32,
-    from: f32,
-    target: f32,
-    start: f64,
-    duration: f32,
     content: f32,
     drag_from: Option<(f32, f32)>,
 }
@@ -269,16 +265,12 @@ impl<'a> Ui<'a> {
     /// where it ended.
     pub fn scroll(&mut self, id: u64, rect: Rect, content: impl FnOnce(&mut Ui, f32) -> f32) {
         const LINE: f32 = 40.0;
-        let now = self.now();
         let input = self.input;
         let hovered = self.pointer_in(rect, input.pointer);
         let mut scroll = std::mem::take(self.state.scroll.entry(id).or_default());
         let max = (scroll.content - rect.height()).max(0.0);
         if hovered && input.wheel != 0.0 && max > 0.0 {
-            scroll.from = scroll.offset;
-            scroll.target = (scroll.target - input.wheel * LINE).clamp(0.0, max);
-            scroll.start = now;
-            scroll.duration = ((scroll.target - scroll.from).abs() / 1000.0).clamp(0.1, 0.3);
+            scroll.offset = (scroll.offset - input.wheel * LINE).clamp(0.0, max);
         }
 
         // The handle, which can be dragged.
@@ -289,26 +281,17 @@ impl<'a> Ui<'a> {
             let (start_y, start_offset) = *scroll.drag_from.get_or_insert((p.y, scroll.offset));
             let per_point = if rect.height() > length { max / (rect.height() - length) } else { 0.0 };
             scroll.offset = (start_offset + (p.y - start_y) * per_point).clamp(0.0, max);
-            scroll.target = scroll.offset;
-            scroll.from = scroll.offset;
         } else {
             scroll.drag_from = None;
         }
-        scroll.target = scroll.target.clamp(0.0, max);
-
-        let t = ((now - scroll.start) as f32 / scroll.duration.max(1e-6)).clamp(0.0, 1.0);
-        if scroll.drag_from.is_none() {
-            let eased = 1.0 - (1.0 - t).powi(3);
-            scroll.offset = (scroll.from + (scroll.target - scroll.from) * eased).clamp(0.0, max);
-            if t < 1.0 {
-                self.repaint_in(0.0);
-            }
-        }
+        scroll.offset = scroll.offset.clamp(0.0, max);
 
         let outer_clip = self.clip;
         self.clip = rect.intersect(&outer_clip);
         self.shapes.push(Shape::Clip(self.clip));
-        let top = rect.top() - scroll.offset;
+        // Whole pixels, so text and shapes, which round to the pixel grid on their own,
+        // move together.
+        let top = rect.top() - self.gfx.snap(scroll.offset);
         let end = content(self, top);
         self.shapes.push(Shape::Unclip);
         self.clip = outer_clip;
@@ -318,7 +301,7 @@ impl<'a> Ui<'a> {
             self.repaint_in(0.0);
         }
 
-        if max > 0.0 && (hovered || bar.down || t < 1.0) {
+        if max > 0.0 && (hovered || bar.down) {
             let y = rect.top() + (rect.height() - length) * (scroll.offset / max);
             let width = if bar.hovered || bar.down { 6.0 } else { 2.0 };
             let handle = Rect::from_min_max(v2(rect.right() - width, y), v2(rect.right(), y + length));
