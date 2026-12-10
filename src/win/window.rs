@@ -578,7 +578,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
         }
         // Space once per press, not again while it is held.
         WM_KEYDOWN if VIRTUAL_KEY(wparam.0 as u16) == VK_SPACE && lparam.0 & (1 << 30) == 0 => {
-            shell.input(|input| input.space = true);
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            shell.input(|input| {
+                input.space = true;
+                input.shift = shift;
+            });
         }
         WM_CLOSE => {
             let quit = shell.app.try_borrow_mut().ok().and_then(|mut app| app.as_mut().map(|app| app.close_requested())).unwrap_or(false);

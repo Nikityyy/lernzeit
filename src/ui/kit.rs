@@ -21,6 +21,8 @@ pub struct Input {
     /// Wheel turns, in lines; positive scrolls up.
     pub wheel: f32,
     pub space: bool,
+    /// Shift was held as space went down.
+    pub shift: bool,
     /// Seconds since start, and when the pointer last moved.
     pub time: f64,
     pub moved_at: f64,
@@ -39,6 +41,7 @@ impl Input {
         self.released = false;
         self.wheel = 0.0;
         self.space = false;
+        self.shift = false;
     }
 }
 

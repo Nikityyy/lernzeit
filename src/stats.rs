@@ -152,6 +152,24 @@ pub fn per_week(days: &BTreeMap<NaiveDate, Ms>, from: NaiveDate, to: NaiveDate) 
     days.range(from..to).map(|(_, ms)| ms).sum::<Ms>() * 7 / n
 }
 
+/// The most days in a row with study time.
+pub fn longest_streak(days: &BTreeMap<NaiveDate, Ms>) -> u32 {
+    let (mut longest, mut run, mut last) = (0, 0, None);
+    for (&day, _) in days.iter().filter(|(_, &ms)| ms > 0) {
+        run = if last == Some(day - Duration::days(1)) { run + 1 } else { 1 };
+        longest = longest.max(run);
+        last = Some(day);
+    }
+    longest
+}
+
+/// "3. März 2026"
+pub fn date(day: NaiveDate) -> String {
+    const MONTHS: [&str; 12] =
+        ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
+    format!("{}. {} {}", day.day(), MONTHS[day.month0() as usize], day.year())
+}
+
 /// The time covered by the stretches and the open one, oldest first. Stretches that
 /// overlap, such as a timer running on two devices at once or a Clock session imported
 /// next to a Lernzeit one, are joined, so no moment counts twice.
@@ -219,6 +237,15 @@ mod tests {
         let days = per_day(&[s], None);
         assert_eq!(days[&NaiveDate::from_ymd_opt(2026, 11, 16).unwrap()], 60 * 60_000);
         assert_eq!(days[&NaiveDate::from_ymd_opt(2026, 11, 17).unwrap()], 60 * 60_000);
+    }
+
+    #[test]
+    fn longest_streak_of_study_days() {
+        let d = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        let days: BTreeMap<_, _> = [(d(1), 1), (d(2), 1), (d(4), 1), (d(5), 0), (d(6), 1), (d(7), 1), (d(8), 1)].into();
+        assert_eq!(longest_streak(&days), 3, "a day with no time breaks the streak");
+        assert_eq!(longest_streak(&BTreeMap::new()), 0);
+        assert_eq!(date(d(3)), "3. November 2026");
     }
 
     #[test]

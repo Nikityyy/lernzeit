@@ -23,13 +23,13 @@ To build it yourself, install [Rust](https://rustup.rs) with the Windows MSVC bu
 
 ## Use
 
-Press the red button or the space bar to start a session. Lernzeit never starts one on its own; music alone does not count as study time.
+Press the red button or the space bar to start the timer. Lernzeit never starts it on its own; music alone does not count as study time. The timer shows everything you studied today, on all your PCs, and starts again from zero at 4:00.
 
 - **Spotify**: the timer keeps running when playback stops. Enable **Spotify pausiert den Timer** in Settings if you want Spotify playback to pause and resume the timer. A timer you paused yourself stays paused.
 - **Taskbar timer**: see elapsed study time beside the notification area on the primary display. Drag the timer horizontally to move it. **Timer in der Taskleiste** in Settings controls visibility.
-- **Space bar**: in Settings you choose what it pauses: the timer and the music, only the timer (the music keeps playing), or only the music.
+- **Space bar**: in Settings you choose what it pauses: the timer and the music, only the timer (the music keeps playing), or only the music. **Shift + space** pauses something else, only the music unless you choose otherwise.
 - **Closing the window** keeps Lernzeit in the tray. Quit it from the tray menu.
-- **Statistics**: per week, month and year, with the average per day and per week. **Als CSV exportieren** in Settings saves your sessions and music as two CSV files in Downloads, ready for Excel.
+- **Statistics**: per week, month and year, and in total since your first study day with your records, with the average per day and per week. **Als CSV exportieren** in Settings saves your sessions and music as two CSV files in Downloads, ready for Excel.
 - **Several PCs**: if OneDrive is set up, Lernzeit shares your history between all PCs signed in to the same OneDrive, with no account or setup. Settings shows how many devices take part, and **Über OneDrive synchronisieren** turns it off.
 
 A study day ends at 4:00 in the morning, so a session past midnight counts for the day you started it. Spotify Free ads are not counted as music.

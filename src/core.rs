@@ -1,7 +1,9 @@
 //! The timer, and how it follows Spotify.
 //!
 //! Rules:
-//! - You start a session yourself. Music alone never counts as study time.
+//! - You start the timer yourself. Music alone never counts as study time.
+//! - The timer shows all of today's study time, from every device. At 04:00 it starts
+//!   again from the new day's time.
 //! - If enabled, when Spotify stops while the timer runs, the timer pauses at the moment the music
 //!   stopped. When Spotify plays again, the timer resumes, but only if Spotify paused it.
 //! - Music heard while the timer runs goes into the listening stats.
@@ -64,8 +66,6 @@ pub fn cover_key(author: &str, album: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub run: Run,
-    pub session_before: Ms,
-    pub whole_day: bool,
 }
 
 /// A request for the Spotify thread.
@@ -78,19 +78,16 @@ pub enum Command {
 pub struct Core {
     pub store: Store,
     pub run: Run,
-    /// Study time of the current session before the stretch that is running now.
-    session_before: Ms,
     pub track: Option<Track>,
     pub playing: bool,
     pub spotify_found: bool,
-    /// A play state we asked Spotify for without the timer following ("music only").
-    /// Spotify's report of it is not a reason to pause or resume the timer.
+    /// The play state we last asked Spotify for, until when it has to arrive. Until
+    /// then, what Spotify reports is our own doing and no reason to pause or resume the
+    /// timer, and the next request starts from the state we asked for: pressing space
+    /// again before Spotify has caught up still plays or pauses the right way.
     expect: Option<(bool, Ms)>,
     listening: Option<(Track, Ms)>,
     last_mark: Ms,
-    /// The timer shows all of today's study time, from every device, instead of a
-    /// session of its own. Set at launch, cleared by "Beenden".
-    whole_day: bool,
 }
 
 impl Core {
@@ -98,26 +95,19 @@ impl Core {
         Self {
             store,
             run: Run::Stopped,
-            session_before: 0,
             track: None,
             playing: false,
             spotify_found: false,
             expect: None,
             listening: None,
             last_mark: 0,
-            whole_day: false,
         }
     }
 
-    /// After a restart, the timer continues from what was studied today, and goes on
-    /// showing today's time: sessions from other devices add to it as they arrive, and at
-    /// 04:00 it starts again from the new day's time.
+    /// After a restart, the timer continues, paused, from what was studied today.
     pub fn continue_today(&mut self, now: Ms) {
-        if self.run == Run::Stopped {
-            self.whole_day = true;
-            if self.today(now) > 0 {
-                self.run = Run::Paused { by: PausedBy::You };
-            }
+        if self.run == Run::Stopped && self.today(now) > 0 {
+            self.run = Run::Paused { by: PausedBy::You };
         }
     }
 
@@ -130,7 +120,7 @@ impl Core {
         self.sync_listening(now);
         self.run = run;
         self.store.clear_running();
-        Snapshot { run: self.run, session_before: self.session_before, whole_day: self.whole_day }
+        Snapshot { run: self.run }
     }
 
     /// Undoes `hand_over` when the new version did not start.
@@ -144,24 +134,14 @@ impl Core {
     /// Continues where the previous version left off.
     pub fn take_over(&mut self, snapshot: Snapshot, now: Ms) {
         self.run = snapshot.run;
-        self.session_before = snapshot.session_before;
-        self.whole_day = snapshot.whole_day;
         if let Some(since) = self.running_since() {
             self.last_mark = now;
             self.store.mark_running(since, now);
         }
     }
 
-    /// Study time of the current session, or of today when continuing the day.
-    pub fn session(&self, now: Ms) -> Ms {
-        if self.whole_day {
-            return self.today(now);
-        }
-        self.session_before + self.running_since().map_or(0, |since| now - since)
-    }
-
-    /// Today's study time on all devices, overlaps counted once.
-    fn today(&self, now: Ms) -> Ms {
+    /// What the timer shows: today's study time on all devices, overlaps counted once.
+    pub fn today(&self, now: Ms) -> Ms {
         let open = self.running_since().map(|since| (since, now));
         let day = crate::stats::study_day(now);
         crate::stats::studied(&self.store.study, open, day, day + chrono::Duration::days(1))
@@ -187,26 +167,33 @@ impl Core {
         }
     }
 
-    /// The main button and the space bar.
+    /// The main button and the tray: what the space bar does.
     pub fn toggle(&mut self, now: Ms) -> Option<Command> {
-        let mode = self.store.settings.space;
+        self.toggle_as(self.store.settings.space, now)
+    }
+
+    /// The space bar, with or without Shift, pausing or resuming what `mode` says.
+    /// Music only still starts the timer when it has not run yet.
+    pub fn toggle_as(&mut self, mode: SpaceMode, now: Ms) -> Option<Command> {
         if mode == SpaceMode::MusicOnly && self.run != Run::Stopped {
             return self.toggle_music(now);
         }
         let music = mode != SpaceMode::TimerOnly && self.spotify_found;
-        match self.run {
+        let playing = self.music_playing(now);
+        let command = match self.run {
             Run::Running { .. } => {
                 self.pause(now, PausedBy::You);
-                (music && self.playing).then_some(Command::Pause)
+                (music && playing).then_some(Command::Pause)
             }
             Run::Stopped | Run::Paused { .. } => {
-                if self.run == Run::Stopped {
-                    self.session_before = 0;
-                }
                 self.resume(now);
-                (music && !self.playing).then_some(Command::Play)
+                (music && !playing).then_some(Command::Play)
             }
+        };
+        if let Some(command) = command {
+            self.expect_music(command, now);
         }
+        command
     }
 
     /// Plays or pauses Spotify without touching the timer.
@@ -214,26 +201,47 @@ impl Core {
         if !self.spotify_found {
             return None;
         }
-        self.expect = Some((!self.playing, now + 3000));
-        Some(if self.playing { Command::Pause } else { Command::Play })
+        let command = if self.music_playing(now) { Command::Pause } else { Command::Play };
+        self.expect_music(command, now);
+        Some(command)
     }
 
-    /// Ends the session.
-    pub fn stop(&mut self, now: Ms) {
-        if let Run::Running { since } = self.run {
-            self.close_study(since, now);
+    /// Whether Spotify plays, or will once it has done what we last asked of it.
+    pub fn music_playing(&self, now: Ms) -> bool {
+        match self.expect {
+            Some((state, until)) if now <= until => state,
+            _ => self.playing,
         }
-        self.run = Run::Stopped;
-        self.session_before = 0;
-        self.whole_day = false;
-        self.sync_listening(now);
+    }
+
+    /// When the play state we asked for stops counting as on its way.
+    pub fn music_expected_until(&self) -> Option<Ms> {
+        self.expect.map(|(_, until)| until)
+    }
+
+    fn expect_music(&mut self, command: Command, now: Ms) {
+        self.expect = Some((command == Command::Play, now + 3000));
     }
 
     /// Spotify started or stopped playing at `at`. A stop is reported only once it has
     /// lasted a moment, so `at` may lie a little in the past.
     pub fn spotify_playing(&mut self, playing: bool, at: Ms) {
         self.playing = playing;
-        let expected = self.expect.take().is_some_and(|(state, until)| state == playing && at <= until);
+        // Reports while our request is on its way are its doing, even one that went the
+        // other way first, as when space is pressed twice quickly. The state we asked for
+        // arriving ends the wait.
+        let expected = match self.expect {
+            Some((state, until)) if at <= until => {
+                if state == playing {
+                    self.expect = None;
+                }
+                true
+            }
+            _ => {
+                self.expect = None;
+                false
+            }
+        };
         if self.store.settings.spotify_pauses_timer && !expected {
             match (playing, self.run) {
                 (false, Run::Running { .. }) => self.pause(at, PausedBy::Spotify),
@@ -280,7 +288,6 @@ impl Core {
         if let Run::Running { since } = self.run {
             let at = at.max(since);
             self.close_study(since, at);
-            self.session_before += at - since;
         }
         self.run = Run::Paused { by };
         self.sync_listening(at);
@@ -351,24 +358,20 @@ mod tests {
         let now = day + 3_600_000;
         c.continue_today(now);
         assert_eq!(c.run, Run::Paused { by: PausedBy::You });
-        assert_eq!(c.session(now), 900_000, "only today's stretches");
+        assert_eq!(c.today(now), 900_000, "only today's stretches");
         c.toggle(now);
-        assert_eq!(c.session(now + 60_000), 960_000);
+        assert_eq!(c.today(now + 60_000), 960_000);
         // The other device's session arrives: 10 new minutes, 1 of them overlapping ours.
         c.store.set_others_for_test(vec![Study { start: now - 540_000, end: now + 60_000, imported: false }]);
-        assert_eq!(c.session(now + 60_000), 960_000 + 540_000);
+        assert_eq!(c.today(now + 60_000), 960_000 + 540_000);
         c.toggle(now + 60_000);
-        assert_eq!(c.session(day + 86_400_000 + 3_600_000), 0, "a paused timer starts the new day at its own time");
-        c.stop(now + 60_000);
-        assert_eq!(c.session(now + 60_000), 0, "ending the session starts the next one at zero");
-        c.toggle(now + 120_000);
-        assert_eq!(c.session(now + 180_000), 60_000);
+        assert_eq!(c.today(day + 86_400_000 + 3_600_000), 0, "a paused timer starts the new day at its own time");
 
         let mut fresh = core();
         fresh.continue_today(now);
         assert_eq!(fresh.run, Run::Stopped, "nothing studied today");
         fresh.store.set_others_for_test(vec![Study { start: day, end: day + 300_000, imported: false }]);
-        assert_eq!(fresh.session(now), 300_000, "time from the other device shows once it arrives");
+        assert_eq!(fresh.today(now), 300_000, "time from the other device shows once it arrives");
     }
 
     #[test]
@@ -390,7 +393,7 @@ mod tests {
         assert!(new.store.study.is_empty());
         new.take_over(snapshot, 61_000);
         assert_eq!(new.run, Run::Running { since: 10_000 });
-        assert_eq!(new.session(70_000), 60_000);
+        assert_eq!(new.today(70_000), 60_000);
         new.toggle(70_000);
         assert_eq!(new.store.study, vec![Study { start: 10_000, end: 70_000, imported: false }], "one unbroken stretch");
     }
@@ -440,7 +443,7 @@ mod tests {
         assert_eq!(c.run, Run::Paused { by: PausedBy::Spotify });
         c.spotify_playing(true, 90_000);
         assert_eq!(c.run, Run::Running { since: 90_000 });
-        assert_eq!(c.session(100_000), 70_000);
+        assert_eq!(c.today(100_000), 70_000);
         assert_eq!(c.store.study, vec![Study { start: 0, end: 60_000, imported: false }]);
     }
 
@@ -475,6 +478,37 @@ mod tests {
     }
 
     #[test]
+    fn pressing_space_quickly_twice_plays_the_music_again() {
+        let mut c = core();
+        c.set_spotify_pauses_timer(true);
+        c.spotify_playing(true, 0);
+        c.toggle(0);
+        assert_eq!(c.toggle(1_000), Some(Command::Pause));
+        // Spotify has not reported the pause yet when space comes again.
+        assert_eq!(c.toggle(1_100), Some(Command::Play));
+        assert_eq!(c.toggle(1_200), Some(Command::Pause));
+        assert_eq!(c.toggle(1_300), Some(Command::Play));
+        // Spotify catches up, stopping briefly before it plays again.
+        c.spotify_playing(false, 1_150);
+        c.spotify_playing(true, 1_600);
+        assert_eq!(c.run, Run::Running { since: 1_300 }, "the brief stop was ours, not a reason to pause");
+        assert!(c.music_playing(1_700));
+        assert_eq!(c.toggle(2_000), Some(Command::Pause));
+    }
+
+    #[test]
+    fn shift_space_pauses_only_what_it_is_set_to() {
+        let mut c = core();
+        c.spotify_playing(true, 0);
+        c.toggle(0);
+        assert_eq!(c.toggle_as(SpaceMode::MusicOnly, 1_000), Some(Command::Pause));
+        assert_eq!(c.run, Run::Running { since: 0 });
+        assert_eq!(c.toggle_as(SpaceMode::TimerOnly, 2_000), None);
+        assert_eq!(c.run, Run::Paused { by: PausedBy::You });
+        assert!(!c.music_playing(2_000), "still paused as asked");
+    }
+
+    #[test]
     fn music_only_keeps_the_timer_running() {
         let mut c = core();
         c.set_spotify_pauses_timer(true);
@@ -500,7 +534,7 @@ mod tests {
         c.spotify_track(None, 11_000);
         c.spotify_playing(true, 15_000);
         assert_eq!(c.run, Run::Running { since: 0 });
-        assert_eq!(c.session(20_000), 20_000);
+        assert_eq!(c.today(20_000), 20_000);
         assert_eq!(c.store.listening.len(), 1);
         assert_eq!(c.store.listening[0].end, 10_000);
     }
@@ -516,7 +550,7 @@ mod tests {
         c.set_spotify_pauses_timer(true);
         c.spotify_playing(true, 20_000);
         assert_eq!(c.run, Run::Paused { by: PausedBy::You });
-        assert_eq!(c.session(30_000), 10_000);
+        assert_eq!(c.today(30_000), 10_000);
     }
 
     #[test]
@@ -538,7 +572,7 @@ mod tests {
         c.toggle(0);
         c.spotify_track(Some(Track { title: "Spotify".into(), artist: String::new(), album: String::new() }), 0);
         c.spotify_track(song("A"), 30_000);
-        c.stop(60_000);
+        c.toggle(60_000);
         assert_eq!(c.store.listening.len(), 1);
         assert_eq!(c.store.study, vec![Study { start: 0, end: 60_000, imported: false }]);
     }

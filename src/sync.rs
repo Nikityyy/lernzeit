@@ -35,9 +35,15 @@ impl Plan {
     /// The plan for this PC, when OneDrive is set up. OneDrive sets `OneDriveConsumer`
     /// for a personal account and `OneDrive` for the default one; the personal one wins,
     /// as a school or work account may go away.
+    ///
+    /// A test run with its own `LERNZEIT_HOME` syncs only to `LERNZEIT_ONEDRIVE`, so its
+    /// made-up history never reaches the real OneDrive folder, where this PC's real copy
+    /// of Lernzeit would take it for its own.
     pub fn detect() -> Option<Self> {
-        let onedrive = ["OneDriveConsumer", "OneDrive"]
-            .into_iter()
+        let sources: &[&str] =
+            if std::env::var_os("LERNZEIT_HOME").is_some() { &["LERNZEIT_ONEDRIVE"] } else { &["OneDriveConsumer", "OneDrive"] };
+        let onedrive = sources
+            .iter()
             .filter_map(std::env::var_os)
             .map(PathBuf::from)
             .find(|p| p.is_dir())?;

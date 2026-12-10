@@ -59,16 +59,33 @@ pub enum SpaceMode {
     MusicOnly,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Settings {
     pub space: SpaceMode,
+    /// What space pauses with Shift held.
+    pub shift_space: SpaceMode,
     pub clock_imported: bool,
     pub spotify_pauses_timer: bool,
     pub hide_taskbar_timer: bool,
     pub taskbar_timer_offset: i32,
     pub sync_off: bool,
     pub auto_update_off: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            space: SpaceMode::Both,
+            shift_space: SpaceMode::MusicOnly,
+            clock_imported: false,
+            spotify_pauses_timer: false,
+            hide_taskbar_timer: false,
+            taskbar_timer_offset: 0,
+            sync_off: false,
+            auto_update_off: false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
