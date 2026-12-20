@@ -13,9 +13,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, SystemTime};
-use windows::core::w;
+use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+};
 
 /// The files a device shares. Settings, the running stretch and covers stay local.
 pub const SHARED: [&str; 2] = ["study.jsonl", "listening.jsonl"];
@@ -32,25 +35,133 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The plan for this PC, when OneDrive is set up. OneDrive sets `OneDriveConsumer`
-    /// for a personal account and `OneDrive` for the default one; the personal one wins,
-    /// as a school or work account may go away.
+    /// The plan for this PC, when OneDrive is set up. Checks every configured OneDrive
+    /// folder (`OneDriveConsumer`, `OneDrive`, `OneDriveCommercial`, and accounts listed
+    /// under `HKCU\Software\Microsoft\OneDrive\Accounts`) and picks the one that already
+    /// holds other devices' Lernzeit folders. On a tie, the earlier source wins, so a
+    /// personal account is preferred when no shared history exists yet.
     ///
     /// A test run with its own `LERNZEIT_HOME` syncs only to `LERNZEIT_ONEDRIVE`, so its
     /// made-up history never reaches the real OneDrive folder, where this PC's real copy
     /// of Lernzeit would take it for its own.
     pub fn detect() -> Option<Self> {
-        let sources: &[&str] =
-            if std::env::var_os("LERNZEIT_HOME").is_some() { &["LERNZEIT_ONEDRIVE"] } else { &["OneDriveConsumer", "OneDrive"] };
-        let onedrive = sources
-            .iter()
-            .filter_map(std::env::var_os)
-            .map(PathBuf::from)
-            .find(|p| p.is_dir())?;
         let name = std::env::var("COMPUTERNAME").ok().map(|n| folder_name(&n)).filter(|n| !n.is_empty()).unwrap_or_else(|| "PC".into());
         let id = machine_guid().unwrap_or_else(|| name.clone());
-        Some(Self { root: onedrive.join("Lernzeit"), name, id })
+        let candidates = if std::env::var_os("LERNZEIT_HOME").is_some() {
+            env_dirs(&["LERNZEIT_ONEDRIVE"])
+        } else {
+            onedrive_dirs()
+        };
+        let root = choose_root(&candidates, &id)?;
+        Some(Self { root, name, id })
     }
+}
+
+/// Existing OneDrive folders for this Windows account, in priority order, deduplicated.
+fn onedrive_dirs() -> Vec<PathBuf> {
+    let mut dirs = env_dirs(&["OneDriveConsumer", "OneDrive", "OneDriveCommercial"]);
+    dirs.extend(registry_onedrive_dirs());
+    dedup_dirs(dirs)
+}
+
+fn env_dirs(names: &[&str]) -> Vec<PathBuf> {
+    names.iter().filter_map(std::env::var_os).map(PathBuf::from).filter(|p| p.is_dir()).collect()
+}
+
+/// Every `UserFolder` registered under `HKCU\Software\Microsoft\OneDrive\Accounts\*`.
+fn registry_onedrive_dirs() -> Vec<PathBuf> {
+    let mut accounts = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\OneDrive\Accounts"), None, KEY_READ, &mut accounts) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut subkeys = Vec::new();
+    let mut name = [0u16; 256];
+    for index in 0.. {
+        let mut len = name.len() as u32;
+        let read = unsafe { RegEnumKeyExW(accounts, index, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None) };
+        if read != ERROR_SUCCESS {
+            break;
+        }
+        subkeys.push(String::from_utf16_lossy(&name[..len as usize]));
+    }
+    subkeys.sort();
+    let mut dirs = Vec::new();
+    for subkey in subkeys {
+        let mut key = HKEY::default();
+        if unsafe { RegOpenKeyExW(accounts, &HSTRING::from(subkey), None, KEY_READ, &mut key) } == ERROR_SUCCESS {
+            if let Some(folder) = read_reg_sz(key, w!("UserFolder")) {
+                let path = PathBuf::from(folder);
+                if path.is_dir() {
+                    dirs.push(path);
+                }
+            }
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(accounts);
+    }
+    dirs
+}
+
+fn read_reg_sz(key: HKEY, value: windows::core::PCWSTR) -> Option<String> {
+    let mut buffer = [0u16; 520];
+    let mut size = std::mem::size_of_val(&buffer) as u32;
+    let read = unsafe { RegGetValueW(key, None, value, RRF_RT_REG_SZ, None, Some(buffer.as_mut_ptr().cast()), Some(&mut size)) };
+    if read != ERROR_SUCCESS {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&buffer[..size as usize / 2]);
+    let s = text.trim_end_matches('\0').trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn dedup_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()).to_string_lossy().to_lowercase();
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// Picks the `Lernzeit` root among candidate OneDrive folders. A folder with more other
+/// devices wins (even if this device accidentally created its own folder in a different
+/// OneDrive); then a folder that already has this device's folder; then the earliest
+/// candidate in priority order.
+fn choose_root(candidates: &[PathBuf], id: &str) -> Option<PathBuf> {
+    if candidates.len() <= 1 {
+        return candidates.first().map(|p| p.join("Lernzeit"));
+    }
+    let mut best = None;
+    let mut best_score = (0, false);
+    for dir in candidates {
+        let root = dir.join("Lernzeit");
+        let score = score_root(&root, id);
+        if best.is_none() || score > best_score {
+            best = Some(root);
+            best_score = score;
+        }
+    }
+    best
+}
+
+fn score_root(root: &Path, id: &str) -> (usize, bool) {
+    let (mut others, mut own) = (0, false);
+    for dir in device_dirs(root) {
+        match owner(&dir) {
+            Some(other) if other == id => own = true,
+            Some(_) => others += 1,
+            None => {}
+        }
+    }
+    (others, own)
 }
 
 /// This device's folder in the shared root.
@@ -245,5 +356,59 @@ mod tests {
     #[test]
     fn reads_the_machine_guid() {
         assert!(machine_guid().is_some_and(|id| id.len() >= 32));
+    }
+
+    #[test]
+    fn chooses_onedrive_with_other_devices_over_wrong_own_folder() {
+        let wrong = crate::store::test_dir();
+        let right = crate::store::test_dir();
+        Folder::claim(&plan(&wrong.join("Lernzeit"), "LAPTOP", "laptop")).unwrap();
+        Folder::claim(&plan(&right.join("Lernzeit"), "DESKTOP", "desktop")).unwrap();
+
+        let chosen = choose_root(&[wrong, right.clone()], "laptop").unwrap();
+        assert_eq!(chosen, right.join("Lernzeit"));
+    }
+
+    #[test]
+    fn chooses_onedrive_with_most_other_devices_then_own_then_priority() {
+        let first = crate::store::test_dir();
+        let second = crate::store::test_dir();
+        let third = crate::store::test_dir();
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::create_dir_all(&third).unwrap();
+
+        // No shared device folders anywhere (even if `second` has an unrelated `Lernzeit` folder):
+        // priority order wins.
+        fs::create_dir_all(second.join("Lernzeit").join("notes")).unwrap();
+        assert_eq!(choose_root(&[first.clone(), second.clone()], "me").unwrap(), first.join("Lernzeit"));
+
+        // If only `second` has this device's folder, keep using it.
+        Folder::claim(&plan(&second.join("Lernzeit"), "ME", "me")).unwrap();
+        assert_eq!(choose_root(&[first.clone(), second.clone()], "me").unwrap(), second.join("Lernzeit"));
+
+        // Another OneDrive with one other device beats `second` (which has only `me`).
+        Folder::claim(&plan(&third.join("Lernzeit"), "A", "a")).unwrap();
+        assert_eq!(choose_root(&[first.clone(), second.clone(), third.clone()], "me").unwrap(), third.join("Lernzeit"));
+
+        // Adding the same other device to `second` makes `second` win because it also has `me`.
+        Folder::claim(&plan(&second.join("Lernzeit"), "A", "a")).unwrap();
+        assert_eq!(choose_root(&[first.clone(), second.clone(), third.clone()], "me").unwrap(), second.join("Lernzeit"));
+
+        // More other devices wins regardless of `own`.
+        Folder::claim(&plan(&first.join("Lernzeit"), "A", "a")).unwrap();
+        Folder::claim(&plan(&first.join("Lernzeit"), "B", "b")).unwrap();
+        assert_eq!(choose_root(&[third, second, first.clone()], "me").unwrap(), first.join("Lernzeit"));
+    }
+
+    #[test]
+    fn dedup_dirs_keeps_first_occurrence_case_insensitively() {
+        let dir = crate::store::test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let upper = PathBuf::from(dir.to_string_lossy().to_uppercase());
+        let other = crate::store::test_dir();
+        fs::create_dir_all(&other).unwrap();
+        let deduped = dedup_dirs(vec![dir.clone(), upper, other.clone()]);
+        assert_eq!(deduped, vec![dir, other]);
     }
 }
