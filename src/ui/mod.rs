@@ -9,7 +9,7 @@ use crate::export;
 use crate::spotify::{now, Remote};
 use crate::stats::{self, clock, hours_minutes, Entry};
 use crate::store::{Ms, SpaceMode, SyncState};
-use crate::update::{self, Updater};
+use crate::update::{self, Status, Updater};
 use crate::win::gfx::Image;
 use crate::win::taskbar::TaskbarTimer;
 use crate::win::tray::{self, Tray};
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use theme::{color, label, label_centered, ROW_MIN, SPACING, SPACING_X};
+use theme::{color, label, label_centered, UpdateLook, ROW_MIN, SPACING, SPACING_X};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenEventW, SetEvent, WaitForSingleObject, INFINITE, SYNCHRONIZATION_SYNCHRONIZE};
 
@@ -63,7 +63,19 @@ pub struct App {
     /// Asks the sync thread to read the other devices now.
     sync_wake: std::sync::mpsc::Sender<()>,
     updater: Updater,
+    install: Install,
+    /// When the check mark for "up to date" turns back into the arrow.
+    current_until: Option<f64>,
     waker: Waker,
+}
+
+/// Installing an update holds up the window for a moment, so it starts only once the
+/// button has been drawn busy.
+#[derive(Clone, Copy, PartialEq)]
+enum Install {
+    No,
+    Asked,
+    Drawn,
 }
 
 impl App {
@@ -142,20 +154,17 @@ impl App {
             restore_listener: Some(restore_listener),
             sync_wake,
             updater,
+            install: Install::No,
+            current_until: None,
             waker: waker.clone(),
         }
     }
 
-    /// Swaps in a downloaded update once nobody would notice, handing the running timer
-    /// to the new version.
-    fn update_when_quiet(&mut self, now: Ms) {
-        let Some(staged) = self.updater.staged() else { return };
-        // Look again in a few seconds, as nothing else may wake the window.
-        self.waker.tick_after(std::time::Duration::from_secs(5));
+    /// Installs the update, handing the running timer to the new version.
+    fn install_update(&mut self, now: Ms) {
+        self.install = Install::No;
+        let Some(staged) = self.updater.install() else { return };
         let window = update::own_window();
-        if !update::quiet_moment(window) {
-            return;
-        }
         // Holding the lock keeps the Spotify and sync threads from writing anything
         // after the state is handed over.
         let mut core = self.core.lock().unwrap();
@@ -174,9 +183,11 @@ impl App {
             Err(e) => {
                 eprintln!("update: {e}");
                 core.keep_running(now);
-                self.updater.discard();
+                self.updater.install_failed(&staged);
             }
         }
+        drop(core);
+        self.waker.repaint();
     }
 
     /// Asks for a redraw when what the window shows next changes on its own.
@@ -238,7 +249,9 @@ impl crate::win::window::App for App {
             self.tray.set_tooltip(&tooltip);
             self.tooltip = tooltip;
         }
-        self.update_when_quiet(now);
+        if self.install == Install::Drawn {
+            self.install_update(now);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, screen: Rect) {
@@ -297,12 +310,55 @@ impl App {
         let current = if self.page == Page::Timer { 0 } else { 1 };
         let chosen = theme::segmented(ui, middle, &["Timer", "Statistik"], current);
         self.page = if chosen == 0 { Page::Timer } else { Page::Stats };
+        if self.updater.enabled() {
+            self.update_button(ui, Rect::from_min_size(rect.min, v2(32.0, rect.height())));
+        }
         let gear = Rect::from_min_max(v2(rect.right() - 32.0, rect.top()), rect.max);
         let response = theme::gear_button(ui, gear);
         ui.tooltip(&response, "Einstellungen");
         if response.clicked {
             self.back_to = self.page;
             self.page = Page::Settings;
+        }
+    }
+
+    /// Looks for updates, and installs one that was found.
+    fn update_button(&mut self, ui: &mut Ui, rect: Rect) {
+        self.updater.in_view();
+        let status = self.updater.status();
+        // "Up to date" shows for a moment, then the button offers to look again.
+        let recent = if status == Status::Current {
+            let until = *self.current_until.get_or_insert(ui.now() + 4.0);
+            if ui.now() < until {
+                ui.repaint_in(until - ui.now());
+            }
+            ui.now() < until
+        } else {
+            self.current_until = None;
+            false
+        };
+        let (look, tip) = match &status {
+            _ if self.install != Install::No => (UpdateLook::Busy, "Wird aktualisiert …".to_owned()),
+            Status::Installing => (UpdateLook::Busy, "Wird aktualisiert …".to_owned()),
+            Status::Checking => (UpdateLook::Busy, "Sucht nach Updates …".to_owned()),
+            Status::Ready(staged) => (UpdateLook::Install, format!("Auf {} aktualisieren", staged.version)),
+            Status::Current if recent => (UpdateLook::Done, format!("Lernzeit {} ist aktuell", update::VERSION)),
+            Status::Idle | Status::Current => (UpdateLook::Look, "Nach Updates suchen".to_owned()),
+            Status::CheckFailed => (UpdateLook::Retry, "Suche fehlgeschlagen. Nochmal versuchen".to_owned()),
+            Status::InstallFailed => (UpdateLook::Retry, "Update fehlgeschlagen. Nochmal versuchen".to_owned()),
+        };
+        let response = theme::update_button(ui, rect, look);
+        ui.tooltip(&response, tip);
+        if self.install == Install::Asked {
+            self.install = Install::Drawn;
+            ui.repaint_in(0.0);
+        }
+        if response.clicked {
+            match look {
+                UpdateLook::Install => self.install = Install::Asked,
+                UpdateLook::Look | UpdateLook::Retry => self.updater.check_now(),
+                UpdateLook::Busy | UpdateLook::Done => {}
+            }
         }
     }
 
@@ -618,7 +674,7 @@ impl App {
                 autostart::set(!on);
             }
             let on = !core.store.settings.auto_update_off;
-            if settings_switch(ui, list, 2, 3, "Automatisch aktualisieren", on) {
+            if settings_switch(ui, list, 2, 3, "Automatisch nach Updates suchen", on) {
                 core.store.settings.auto_update_off = on;
                 core.store.save_settings();
             }

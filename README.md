@@ -15,7 +15,9 @@ The app is in German.
 
 Windows 10 or 11 (64-bit). Download the latest `Lernzeit-Setup` from the [releases page](https://github.com/Nikityyy/lernzeit/releases/latest) and open it. It installs for your Windows account, adds Lernzeit to the Start menu, and offers a desktop shortcut. It needs no admin password or internet connection.
 
-Lernzeit updates itself. It checks for a new release at launch and then every hour, downloads it in the background and verifies its SHA-256 checksum. It swaps the new version in when you are not using the window. A running timer carries on without a gap, and the window reopens where it was. **Automatisch aktualisieren** in Settings turns this off. Then, or to update from 0.1.6 or older, quit Lernzeit from its tray menu and run the newer installer. Your history stays in `%APPDATA%\Lernzeit`. Uninstalling removes the app and shortcuts but keeps that history.
+The button at the top left looks for updates. Lernzeit also looks on its own: at launch, every hour, and more often while its window is open. When there is a new release, the button turns red with an arrow pointing down. Click it and the new version opens in the same place, with a running timer carrying on without a gap. Nothing is installed until you click. The new version is downloaded beforehand and checked against its SHA-256 checksum, and if it does not start, the old one keeps running. **Automatisch nach Updates suchen** in Settings turns the automatic check off.
+
+To update from 0.1.6 or older, quit Lernzeit from its tray menu and run the newer installer. Your history stays in `%APPDATA%\Lernzeit`. Uninstalling removes the app and shortcuts but keeps that history.
 
 The installer is not code-signed yet, so Windows may show an unknown-publisher or SmartScreen warning. The release includes a SHA-256 checksum. `Lernzeit.exe` is the same program under its plain name, which runs without installing.
 

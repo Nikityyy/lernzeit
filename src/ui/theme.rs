@@ -184,6 +184,68 @@ pub fn gear_button(ui: &mut Ui, rect: Rect) -> Response {
     response
 }
 
+/// What the update button looks like.
+#[derive(Clone, Copy, PartialEq)]
+pub enum UpdateLook {
+    /// An arrow going round: look for updates.
+    Look,
+    /// The same, in the accent colour: something went wrong, try again.
+    Retry,
+    /// The arrow turns.
+    Busy,
+    /// A check mark: up to date.
+    Done,
+    /// A filled button with an arrow down: install the update.
+    Install,
+}
+
+/// The update button, the counterpart of the gear.
+pub fn update_button(ui: &mut Ui, rect: Rect, look: UpdateLook) -> Response {
+    use std::f32::consts::TAU;
+    let response = ui.interact(id("update"), rect);
+    let c = rect.center();
+    let clickable = look != UpdateLook::Busy;
+    if look == UpdateLook::Install {
+        let scale = ui.animate(response.id, if response.down { 0.94 } else { 1.0 }, 0.08);
+        ui.circle(c, 14.0 * scale, if response.hovered { color::ACCENT_HOVER } else { color::ACCENT });
+        ui.line(c + v2(0.0, -6.5), c + v2(0.0, 5.0), 2.2, Color::WHITE);
+        ui.line(c + v2(-4.8, 1.0), c + v2(0.7, 6.5), 2.2, Color::WHITE);
+        ui.line(c + v2(4.8, 1.0), c + v2(-0.7, 6.5), 2.2, Color::WHITE);
+        ui.hand(&response);
+        return response;
+    }
+    if response.hovered && clickable {
+        ui.circle(c, 16.0, color::FILL);
+        ui.hand(&response);
+    }
+    if look == UpdateLook::Done {
+        check(ui, c + v2(6.0, 0.5), color::SECONDARY);
+        return response;
+    }
+    let ink = if look == UpdateLook::Retry { color::ACCENT } else { color::SECONDARY };
+    let turn = if look == UpdateLook::Busy {
+        ui.repaint_in(0.0);
+        (ui.now() % 1.0) as f32 * TAU
+    } else {
+        0.0
+    };
+    // Most of a circle, clockwise from the upper right, with a gap for the arrowhead.
+    const RADIUS: f32 = 7.2;
+    const STEPS: usize = 40;
+    let (from, length) = (turn, TAU * 0.82);
+    let at = |i: usize| c + V2::angled(from + length * i as f32 / STEPS as f32) * RADIUS;
+    for i in 0..STEPS {
+        // Each piece reaches a little into the next, which closes the seams.
+        let (a, b) = (at(i), at(i + 1));
+        ui.line(a, b + (b - a) * 0.2, 2.2, ink);
+    }
+    let end = V2::angled(from + length);
+    let ahead = v2(-end.y, end.x);
+    let base = c + end * RADIUS;
+    ui.polygon(vec![base + end * 3.6, base + ahead * 5.0, base - end * 3.6], 0.8, ink);
+    response
+}
+
 /// "‹ Zurück", in the accent colour like an iOS back button.
 pub fn back_button(ui: &mut Ui, bar: Rect) -> Response {
     let width = ui.text_size("Zurück", regular(15.0)).x + 16.0;

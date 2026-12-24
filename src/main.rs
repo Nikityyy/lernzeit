@@ -22,9 +22,9 @@ mod win;
 use std::sync::{Arc, Mutex};
 use win::window::{self, Options};
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
 use ui::geom::v2;
 
 /// The name every per-instance kernel object starts with. A test run with its own
@@ -83,17 +83,6 @@ fn main() {
         None => core.continue_today(spotify::now()),
     }
     let core = Arc::new(Mutex::new(core));
-    if previous_running {
-        // The previous version quits once it knows this one is ready, which hands over
-        // the instance mutex.
-        update::signal_ready();
-        let wait = unsafe { WaitForSingleObject(instance, 30_000) };
-        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-            return;
-        }
-    }
-    update::tidy_up();
-
     // After an update the window opens where the previous version's was.
     let placed = handover.as_ref().and_then(|h| h.window);
     let options = Options {
@@ -102,8 +91,19 @@ fn main() {
         min_size: v2(360.0, 600.0),
         position: placed.map(|w| v2(w.x, w.y)),
         visible: !std::env::args().any(|a| a == "--hidden"),
+        maximized: placed.is_some_and(|w| w.maximized),
+        // An update puts the new window where the old one is: in front, if that is.
+        in_front: placed.is_some_and(|w| !w.minimized) && window::lernzeit_in_front(),
     };
-    window::run(options, |waker| Box::new(ui::App::new(waker, core, restore_event, handover)));
+    let ready = || {
+        // The previous version quits once this one is up. Until then its window stays,
+        // so there is no gap in which Lernzeit is gone.
+        if previous_running {
+            update::signal_ready();
+        }
+        update::tidy_up();
+    };
+    window::run(options, |waker| Box::new(ui::App::new(waker, core, restore_event, handover)), ready);
     unsafe {
         let _ = CloseHandle(restore_event);
         let _ = CloseHandle(instance);

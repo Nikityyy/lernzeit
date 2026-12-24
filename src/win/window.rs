@@ -39,6 +39,9 @@ pub struct Options {
     /// The outer top-left corner, in points. Windows picks one when `None`.
     pub position: Option<V2>,
     pub visible: bool,
+    pub maximized: bool,
+    /// Takes the foreground when it opens, even if Windows would not give it.
+    pub in_front: bool,
 }
 
 /// What other parts of the app, also on other threads, ask of the window.
@@ -140,8 +143,8 @@ struct Shell {
 }
 
 /// Opens the window and runs until it closes. `make_app` builds the app once the
-/// window exists.
-pub fn run(options: Options, make_app: impl FnOnce(&Waker) -> Box<dyn App>) {
+/// window exists; `ready` runs once its first frame is up.
+pub fn run(options: Options, make_app: impl FnOnce(&Waker) -> Box<dyn App>, ready: impl FnOnce()) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -174,17 +177,21 @@ pub fn run(options: Options, make_app: impl FnOnce(&Waker) -> Box<dyn App>) {
         // Keep the window off the screen until its first frame is painted, so it
         // never flashes an empty frame.
         set_cloaked(window, true);
-        unsafe { let _ = ShowWindow(window, SW_SHOW); }
+        unsafe { let _ = ShowWindow(window, if options.maximized { SW_SHOWMAXIMIZED } else { SW_SHOW }); }
         *shell.due.lock().unwrap() = Due::now();
         shell.frame();
         unsafe { let _ = DwmFlush(); }
         set_cloaked(window, false);
+        if options.in_front && unsafe { GetForegroundWindow() } != window {
+            unsafe { force_foreground(window) };
+        }
         // Give back what starting up touched once the window has settled.
         unsafe { SetTimer(Some(window), TRIM_TIMER, 5000, None) };
     } else {
         // Starting in the tray: give back what starting up touched.
         trim_memory();
     }
+    ready();
     shell.schedule();
 
     let mut message = MSG::default();
@@ -610,6 +617,13 @@ fn cursor(hand: bool) -> HCURSOR {
 fn trim_memory() {
     use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
     unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+}
+
+/// Whether the window the user is working in is a Lernzeit window, of any process.
+pub fn lernzeit_in_front() -> bool {
+    let mut class = [0u16; 16];
+    let len = unsafe { GetClassNameW(GetForegroundWindow(), &mut class) } as usize;
+    String::from_utf16_lossy(&class[..len]) == "Lernzeit"
 }
 
 /// Hides a window from the screen without hiding it from Windows, so it can paint
