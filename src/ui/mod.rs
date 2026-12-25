@@ -66,6 +66,8 @@ pub struct App {
     install: Install,
     /// When the check mark for "up to date" turns back into the arrow.
     current_until: Option<f64>,
+    /// The last CSV export could not be written.
+    export_failed: bool,
     waker: Waker,
 }
 
@@ -156,6 +158,7 @@ impl App {
             updater,
             install: Install::No,
             current_until: None,
+            export_failed: false,
             waker: waker.clone(),
         }
     }
@@ -730,12 +733,14 @@ impl App {
                 let _ = std::process::Command::new("explorer").arg(&dir).spawn();
             }
             let (rect, response) = theme::row(ui, list, "export", 1, 2, true);
-            ui.text(rect.left_center(), Align::LEFT_CENTER, "Als CSV exportieren", regular(15.0), color::LABEL);
+            let (text, ink) = if self.export_failed { ("Export fehlgeschlagen. Datei noch geöffnet?", color::ACCENT) } else { ("Als CSV exportieren", color::LABEL) };
+            ui.text(rect.left_center(), Align::LEFT_CENTER, text, regular(15.0), ink);
             theme::chevron(ui, rect.right_center());
             if response.clicked {
                 let core = self.core.lock().unwrap();
                 let written = export::to_downloads(&core.store.study, &core.store.listening);
                 drop(core);
+                self.export_failed = written.is_err();
                 match written {
                     // Explorer opens the Downloads folder with the export selected.
                     Ok(path) => {
