@@ -2,7 +2,7 @@
 //! background, grey cards with 12 point corners, one accent colour.
 
 use super::geom::{v2, Color, Rect, V2};
-use super::kit::{id, regular, semibold, Align, Column, Response, Shape, Ui};
+use super::kit::{id, regular, semibold, Align, Column, Key, Response, Shape, Ui};
 use crate::win::gfx::{Font, Image};
 use std::rc::Rc;
 
@@ -90,6 +90,36 @@ pub fn chevron(ui: &mut Ui, right_center: V2) {
     let c = right_center - v2(1.0, 0.0);
     ui.line(c + v2(-5.0, -6.0), c, 2.0, color::TERTIARY);
     ui.line(c, c + v2(-5.0, 6.0), 2.0, color::TERTIARY);
+}
+
+/// A round button with a chevron to the left or right. Disabled, it only shows where it
+/// would be.
+fn chevron_button(ui: &mut Ui, center: V2, key: impl std::hash::Hash, right: bool, enabled: bool) -> bool {
+    let response = ui.interact(id(key), Rect::from_center_size(center, V2::splat(32.0)));
+    if enabled {
+        ui.circle(center, 14.0, if response.hovered { color::FILL_HOVER } else { color::FILL });
+        ui.hand(&response);
+    }
+    let ink = if enabled { color::LABEL } else { color::FILL_HOVER };
+    let x = if right { 2.0 } else { -2.0 };
+    ui.line(center + v2(-x, -5.0), center + v2(x, 0.0), 2.0, ink);
+    ui.line(center + v2(x, 0.0), center + v2(-x, 5.0), 2.0, ink);
+    enabled && response.clicked
+}
+
+/// "‹  Diese Woche  ›": steps through time with the buttons or the arrow keys. Returns -1
+/// for a step back, 1 for one forward and 0 for none.
+pub fn stepper(ui: &mut Ui, rect: Rect, key: &str, text: &str, can_go: (bool, bool)) -> i32 {
+    ui.text(rect.center(), Align::CENTER_CENTER, text, semibold(15.0), color::LABEL);
+    let back = chevron_button(ui, v2(rect.left() + 16.0, rect.center().y), (key, "back"), false, can_go.0);
+    let forward = chevron_button(ui, v2(rect.right() - 16.0, rect.center().y), (key, "forward"), true, can_go.1);
+    if back || (can_go.0 && ui.key(Key::Left)) {
+        -1
+    } else if forward || (can_go.1 && ui.key(Key::Right)) {
+        1
+    } else {
+        0
+    }
 }
 
 /// A small grey heading above a card.

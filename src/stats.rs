@@ -177,11 +177,27 @@ pub fn longest_streak(days: &BTreeMap<NaiveDate, Ms>) -> u32 {
     longest
 }
 
+const MONTHS: [&str; 12] =
+    ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
+
 /// "3. März 2026"
 pub fn date(day: NaiveDate) -> String {
-    const MONTHS: [&str; 12] =
-        ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
     format!("{}. {} {}", day.day(), MONTHS[day.month0() as usize], day.year())
+}
+
+/// "März 2026"
+pub fn month(day: NaiveDate) -> String {
+    format!("{} {}", MONTHS[day.month0() as usize], day.year())
+}
+
+/// "2. – 8. März 2026", or as much of both dates as it takes.
+pub fn date_range(first: NaiveDate, last: NaiveDate) -> String {
+    let start = match (first.year() == last.year(), first.month() == last.month()) {
+        (true, true) => format!("{}.", first.day()),
+        (true, false) => format!("{}. {}", first.day(), MONTHS[first.month0() as usize]),
+        _ => date(first),
+    };
+    format!("{start} – {}", date(last))
 }
 
 /// The time covered by the stretches and the open one, oldest first. Stretches that

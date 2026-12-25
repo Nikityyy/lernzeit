@@ -6,7 +6,7 @@
 
 use super::gfx::Gfx;
 use crate::ui::geom::{v2, Rect, V2};
-use crate::ui::kit::{self, Input, State, Ui};
+use crate::ui::kit::{self, Input, Key, State, Ui};
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -596,6 +596,16 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 input.space = true;
                 input.shift = shift;
             });
+        }
+        WM_KEYDOWN => {
+            let key = match VIRTUAL_KEY(wparam.0 as u16) {
+                VK_LEFT => Some(Key::Left),
+                VK_RIGHT => Some(Key::Right),
+                _ => None,
+            };
+            if let Some(key) = key {
+                shell.input(|input| input.keys.push(key));
+            }
         }
         WM_CLOSE => {
             let quit = shell.app.try_borrow_mut().ok().and_then(|mut app| app.as_mut().map(|app| app.close_requested())).unwrap_or(false);

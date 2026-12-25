@@ -50,6 +50,8 @@ pub struct App {
     page: Page,
     back_to: Page,
     range: Range,
+    /// How many weeks, months or years before the current one the statistics show.
+    back: u32,
     covers: HashMap<String, Rc<Image>>,
     quitting: Arc<AtomicBool>,
     tray: Tray,
@@ -136,6 +138,7 @@ impl App {
             page: [Page::Timer, Page::Stats, Page::Settings].get(page as usize).copied().unwrap_or(Page::Timer),
             back_to: Page::Timer,
             range: RANGES.get(range as usize).copied().unwrap_or(Range::Week),
+            back: 0,
             covers: HashMap::new(),
             quitting,
             tray,
@@ -483,7 +486,7 @@ impl App {
             let open = core.running_since().map(|since| (since, now));
             let days = stats::per_day(&core.store.study, open);
             let first = days.keys().next().copied().unwrap_or(today).min(today);
-            let (from, to) = bounds(range, today, first);
+            let (from, to) = bounds(range, today, first, self.back);
             let hours = stats::per_hour(&core.store.study, open, from, to);
             let top = stats::top(&core.store.listening, core.listening_now(now).as_ref(), from, to, 5);
             (days, first, from, to, hours, top)
@@ -491,8 +494,19 @@ impl App {
 
         let mut col = Column::new(area.left(), area.top(), area.width(), SPACING);
         let chosen = theme::segmented(ui, col.next(32.0), &["Woche", "Monat", "Jahr", "Gesamt"], range as usize);
-        self.range = RANGES[chosen];
+        if RANGES[chosen] != range {
+            self.range = RANGES[chosen];
+            self.back = 0;
+        }
         col.space(12.0);
+        // The day, month or year of today, if it is in view.
+        let current = self.back == 0;
+        let (name, dates) = range_names(range, from, to, self.back);
+        if range != Range::All {
+            let step = theme::stepper(ui, col.next(32.0), "range", &name, (first < from, !current));
+            self.back = self.back.saturating_add_signed(-step);
+            col.space(6.0);
+        }
         let scroll = Rect::from_min_max(v2(area.left(), col.y), area.max);
 
         ui.scroll(id("stats"), scroll, |ui, top_y| {
@@ -501,13 +515,7 @@ impl App {
             let counted = stats::counted_days(from, to, first, today);
             let elapsed = (counted.1 - counted.0).num_days();
             theme::card(ui, &mut col, |ui, inner| {
-                let title = match range {
-                    Range::Week => "Diese Woche",
-                    Range::Month => "Dieser Monat",
-                    Range::Year => "Dieses Jahr",
-                    Range::All => "Insgesamt",
-                };
-                label(ui, inner, title, regular(13.0), color::SECONDARY);
+                label(ui, inner, &dates, regular(13.0), color::SECONDARY);
                 label(ui, inner, &hours_minutes(total), semibold(28.0), color::LABEL);
                 label(ui, inner, &format!("Ø {} pro Tag", hours_minutes(total / elapsed)), regular(13.0), color::SECONDARY);
                 // The week view averages the full weeks before this one, from the first
@@ -530,16 +538,16 @@ impl App {
                         let this: Vec<Ms> = (0..7).map(|i| days.get(&(from + Duration::days(i))).copied().unwrap_or(0)).collect();
                         let last: Vec<Ms> = (0..7).map(|i| days.get(&(from - Duration::days(7 - i))).copied().unwrap_or(0)).collect();
                         let labels = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
-                        let today_index = (today - from).num_days() as usize;
-                        bars(ui, inner, "week", &this, Some(&last), &|i| Some(labels[i].to_owned()), Some(today_index));
+                        let today_index = current.then(|| (today - from).num_days() as usize);
+                        bars(ui, inner, "week", &this, Some(&last), &|i| Some(labels[i].to_owned()), today_index);
                         inner.space(8.0);
-                        legend(ui, inner);
+                        legend(ui, inner, if current { "Diese Woche" } else { "Gezeigte Woche" });
                     }
                     Range::Month => {
                         let n = (to - from).num_days() as usize;
                         let values: Vec<Ms> = (0..n).map(|i| days.get(&(from + Duration::days(i as i64))).copied().unwrap_or(0)).collect();
-                        let today_index = (today - from).num_days() as usize;
-                        bars(ui, inner, "month", &values, None, &|i| [0, 7, 14, 21, 28].contains(&i).then(|| (i + 1).to_string()), Some(today_index));
+                        let today_index = current.then(|| (today - from).num_days() as usize);
+                        bars(ui, inner, "month", &values, None, &|i| [0, 7, 14, 21, 28].contains(&i).then(|| (i + 1).to_string()), today_index);
                     }
                     Range::Year => {
                         // One bar per month, like the year view in Apple Health.
@@ -550,7 +558,7 @@ impl App {
                             })
                             .collect();
                         let initials = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
-                        bars(ui, inner, "year", &months, None, &|i| Some(initials[i].to_owned()), Some(today.month0() as usize));
+                        bars(ui, inner, "year", &months, None, &|i| Some(initials[i].to_owned()), current.then(|| today.month0() as usize));
                     }
                     Range::All => {
                         // One bar per month since the first one studied.
@@ -787,21 +795,47 @@ fn settings_switch(ui: &mut Ui, list: &mut Column, index: usize, count: usize, l
     theme::switch(ui, knob, ("switch", label), on).clicked
 }
 
-/// The days the range covers: `from` inclusive, `to` exclusive. `first` is the first
-/// day studied.
-fn bounds(range: Range, today: NaiveDate, first: NaiveDate) -> (NaiveDate, NaiveDate) {
+/// The days the range covers, `back` ranges before the current one: `from` inclusive, `to`
+/// exclusive. `first` is the first day studied.
+fn bounds(range: Range, today: NaiveDate, first: NaiveDate, back: u32) -> (NaiveDate, NaiveDate) {
     match range {
         Range::Week => {
-            let monday = stats::monday(today);
+            let monday = stats::monday(today) - Duration::weeks(back.into());
             (monday, monday + Duration::days(7))
         }
-        Range::Month => (stats::first_of_month(today), stats::next_month(today)),
+        Range::Month => {
+            let month = stats::first_of_month(today) - chrono::Months::new(back);
+            (month, stats::next_month(month))
+        }
         Range::Year => {
-            let january = NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap_or(today);
-            (january, NaiveDate::from_ymd_opt(today.year() + 1, 1, 1).unwrap_or(today))
+            let january = |year| NaiveDate::from_ymd_opt(year, 1, 1).unwrap_or(today);
+            let year = today.year() - back as i32;
+            (january(year), january(year + 1))
         }
         Range::All => (first, today + Duration::days(1)),
     }
+}
+
+/// What the range is called, and its dates.
+fn range_names(range: Range, from: NaiveDate, to: NaiveDate, back: u32) -> (String, String) {
+    let dates = match range {
+        Range::Week | Range::All => stats::date_range(from, to - Duration::days(1)),
+        Range::Month => stats::month(from),
+        Range::Year => from.year().to_string(),
+    };
+    let name = match (range, back) {
+        (Range::Week, 0) => "Diese Woche",
+        (Range::Week, 1) => "Letzte Woche",
+        (Range::Month, 0) => "Dieser Monat",
+        (Range::Month, 1) => "Letzter Monat",
+        (Range::Year, 0) => "Dieses Jahr",
+        (Range::Year, 1) => "Letztes Jahr",
+        (Range::Week, n) => return (format!("Vor {n} Wochen"), dates),
+        (Range::Month, n) => return (format!("Vor {n} Monaten"), dates),
+        (Range::Year, n) => return (format!("Vor {n} Jahren"), dates),
+        (Range::All, _) => "Insgesamt",
+    };
+    (name.to_owned(), dates)
 }
 
 /// Today's study time in thin, large digits. Every digit gets the same width, so the
@@ -875,11 +909,11 @@ fn bars(ui: &mut Ui, col: &mut Column, key: &str, values: &[Ms], ghost: Option<&
 }
 
 /// "■ Diese Woche  ■ Vorwoche" under the week chart.
-fn legend(ui: &mut Ui, col: &mut Column) {
+fn legend(ui: &mut Ui, col: &mut Column, shown: &str) {
     // Measured: the row under the chart is 20 points tall.
     let row = col.next(20.0);
     let mut x = row.left();
-    for (ink, text) in [(color::ACCENT, "Diese Woche"), (color::FILL, "Vorwoche")] {
+    for (ink, text) in [(color::ACCENT, shown), (color::FILL, "Vorwoche")] {
         let square = Rect::from_min_size(v2(x, row.center().y - 5.0), v2(10.0, 10.0));
         ui.rect(square, 3.0, ink);
         x = square.right() + SPACING_X;

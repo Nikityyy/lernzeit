@@ -7,6 +7,13 @@ use crate::win::gfx::{Font, Gfx, Image, Weight};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// A key that moves through a page. Space has its own field in [`Input`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Key {
+    Left,
+    Right,
+}
+
 /// The pointer and keys since the last frame.
 #[derive(Clone, Default)]
 pub struct Input {
@@ -23,6 +30,7 @@ pub struct Input {
     pub space: bool,
     /// Shift was held as space went down.
     pub shift: bool,
+    pub keys: Vec<Key>,
     /// Seconds since start, and when the pointer last moved.
     pub time: f64,
     pub moved_at: f64,
@@ -32,7 +40,7 @@ impl Input {
     /// Whether a click, key or wheel turn came in. What it changed shows only in the
     /// frame after, since widgets above the one clicked are already laid out.
     pub fn acted(&self) -> bool {
-        self.pressed || self.released || self.wheel != 0.0 || self.space
+        self.pressed || self.released || self.wheel != 0.0 || self.space || !self.keys.is_empty()
     }
 
     /// The input without what happened once.
@@ -49,6 +57,7 @@ impl Input {
         self.wheel = 0.0;
         self.space = false;
         self.shift = false;
+        self.keys.clear();
     }
 }
 
@@ -154,6 +163,10 @@ impl<'a> Ui<'a> {
             clip: screen,
             tooltip: None,
         }
+    }
+
+    pub fn key(&self, key: Key) -> bool {
+        self.input.keys.contains(&key)
     }
 
     pub fn now(&self) -> f64 {
