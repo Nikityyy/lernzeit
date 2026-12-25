@@ -22,6 +22,9 @@ use windows::Storage::Streams::DataReader;
 /// short stop.
 const SETTLE: Ms = 250;
 const RESCAN: Duration = Duration::from_secs(3);
+/// How long to wait when Windows does not hand out its media sessions, as can happen
+/// right after signing in.
+const RETRY: Duration = Duration::from_secs(10);
 
 enum Wake {
     Changed,
@@ -42,20 +45,25 @@ pub fn start(core: Arc<Mutex<Core>>, changed: impl Fn() + Send + 'static) -> Rem
     let (tx, rx) = channel();
     let remote = Remote(tx.clone());
     std::thread::spawn(move || {
-        if let Err(e) = run(core, tx, rx, changed) {
-            eprintln!("spotify: {e}");
-        }
+        let manager = loop {
+            match Manager::RequestAsync().and_then(|op| op.join()) {
+                Ok(manager) => break manager,
+                Err(e) => eprintln!("spotify: {e}"),
+            }
+            std::thread::sleep(RETRY);
+        };
+        run(manager, core, tx, rx, changed);
     });
     remote
 }
 
-fn run(core: Arc<Mutex<Core>>, tx: Sender<Wake>, rx: Receiver<Wake>, changed: impl Fn()) -> windows::core::Result<()> {
-    let manager = Manager::RequestAsync()?.join()?;
+fn run(manager: Manager, core: Arc<Mutex<Core>>, tx: Sender<Wake>, rx: Receiver<Wake>, changed: impl Fn()) {
+    // Without the events, the check every few seconds still notices every change.
     let wake = tx.clone();
-    manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+    let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
         let _ = wake.send(Wake::Changed);
         Ok(())
-    }))?;
+    }));
 
     let mut session: Option<(Session, HSTRING)> = None;
     let mut playing = false;
@@ -69,14 +77,14 @@ fn run(core: Arc<Mutex<Core>>, tx: Sender<Wake>, rx: Receiver<Wake>, changed: im
         if found.as_ref().map(|s| &s.1) != session.as_ref().map(|s| &s.1) {
             if let Some((s, _)) = &found {
                 let (a, b) = (tx.clone(), tx.clone());
-                s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
                     let _ = a.send(Wake::Changed);
                     Ok(())
-                }))?;
-                s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                }));
+                let _ = s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
                     let _ = b.send(Wake::Changed);
                     Ok(())
-                }))?;
+                }));
             }
             session = found;
         }
@@ -122,7 +130,7 @@ fn run(core: Arc<Mutex<Core>>, tx: Sender<Wake>, rx: Receiver<Wake>, changed: im
         match rx.recv_timeout(wait) {
             Ok(Wake::Do(command)) => perform(&session, command),
             Ok(Wake::Changed) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Disconnected) => return,
         }
         // Several events often arrive together; handle them in one pass.
         while let Ok(extra) = rx.try_recv() {
