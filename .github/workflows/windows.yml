@@ -1,0 +1,42 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+
+  # A version tag drafts the release with its files. Publishing the draft offers the
+  # update to everyone.
+  release:
+    if: github.ref_type == 'tag'
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          .\build-installer.ps1
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          if (-not (Test-Path "target\installer\Lernzeit-Setup-$version.exe")) {
+            throw "The version in Cargo.toml is not $version."
+          }
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem target\installer).FullName
+          gh release create $env:GITHUB_REF_NAME $files --draft --verify-tag --title "Lernzeit $($env:GITHUB_REF_NAME.TrimStart('v'))" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'The release could not be drafted.' }
