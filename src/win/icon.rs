@@ -35,7 +35,8 @@ pub fn hicon(size: u32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    let mask = vec![0u8; (size * size / 8) as usize];
+    // Its rows are padded to 16 bits.
+    let mask = vec![0u8; (size.div_ceil(16) * 2 * size) as usize];
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::CreateIcon(None, size as i32, size as i32, 1, 32, mask.as_ptr(), pixels.as_ptr()).ok()
     }
