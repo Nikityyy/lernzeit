@@ -5,7 +5,7 @@
 //! seconds, so it notices Spotify starting or closing.
 
 use crate::core::{Command, Core, Track};
-use crate::store::Ms;
+use crate::store::{write_atomic, Ms};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use windows::core::HSTRING;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
+    GlobalSystemMediaTransportControlsSessionMediaProperties as Media,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
@@ -65,17 +66,21 @@ fn run(manager: Manager, core: Arc<Mutex<Core>>, tx: Sender<Wake>, rx: Receiver<
         Ok(())
     }));
 
-    let mut session: Option<(Session, HSTRING)> = None;
+    let mut listened: Option<(Session, HSTRING)> = None;
     let mut playing = false;
     // When Spotify stopped, while we wait to see whether it stays stopped.
     let mut stopped_at: Option<Ms> = None;
     let mut track: Option<Track> = None;
+    // Where the cover of the track goes, until it is there.
+    let mut cover: Option<std::path::PathBuf> = None;
 
     loop {
         // Find Spotify's session (Store app or classic installer) and listen to it.
-        let found = find_spotify(&manager);
-        if found.as_ref().map(|s| &s.1) != session.as_ref().map(|s| &s.1) {
-            if let Some((s, _)) = &found {
+        // The session is asked for anew each time, as one kept from before Spotify was
+        // restarted stays silent. Its events come from the one kept in `listened`.
+        let session = find_spotify(&manager);
+        if session.as_ref().map(|s| &s.1) != listened.as_ref().map(|s| &s.1) {
+            if let Some((s, _)) = &session {
                 let (a, b) = (tx.clone(), tx.clone());
                 let _ = s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
                     let _ = a.send(Wake::Changed);
@@ -86,7 +91,7 @@ fn run(manager: Manager, core: Arc<Mutex<Core>>, tx: Sender<Wake>, rx: Receiver<
                     Ok(())
                 }));
             }
-            session = found;
+            listened = session.clone();
         }
 
         let now = now();
@@ -114,16 +119,25 @@ fn run(manager: Manager, core: Arc<Mutex<Core>>, tx: Sender<Wake>, rx: Receiver<
         // media properties, whose async join can take noticeably longer to complete.
         changed();
 
-        let new_track = session.as_ref().and_then(|(s, _)| read_track(s));
+        let media = session.as_ref().and_then(|(s, _)| s.TryGetMediaPropertiesAsync().ok()?.join().ok());
+        let new_track = media.as_ref().and_then(read_track);
         if new_track != track {
-            if let (Some(t), Some((s, _))) = (&new_track, &session) {
-                // Fetching a cover takes a moment, in which the window must not wait.
-                let path = core.lock().unwrap().store.cover_path(&t.cover_key());
-                save_cover(s, &path);
-            }
             track = new_track.clone();
-            core.lock().unwrap().spotify_track(new_track, now);
+            let mut core = core.lock().unwrap();
+            cover = new_track.as_ref().filter(|t| t.kind().is_some()).map(|t| core.store.cover_path(&t.cover_key()));
+            core.spotify_track(new_track, now);
+            drop(core);
             changed();
+        }
+        // Without the lock, as fetching a cover takes a moment. Spotify may deliver it
+        // later than the title, so this tries again until it is there.
+        if let (Some(path), Some(media)) = (&cover, &media) {
+            if path.exists() {
+                cover = None;
+            } else if save_cover(media, path).is_some() {
+                cover = None;
+                changed();
+            }
         }
 
         let wait = if stopped_at.is_some() { Duration::from_millis(SETTLE as u64 / 3) } else { RESCAN };
@@ -159,36 +173,31 @@ fn find_spotify(manager: &Manager) -> Option<(Session, HSTRING)> {
     })
 }
 
-fn read_track(s: &Session) -> Option<Track> {
-    let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+fn read_track(media: &Media) -> Option<Track> {
     let track = Track {
-        title: p.Title().ok()?.to_string(),
-        artist: p.Artist().map(|a| a.to_string()).unwrap_or_default(),
-        album: p.AlbumTitle().map(|a| a.to_string()).unwrap_or_default(),
+        title: media.Title().ok()?.to_string(),
+        artist: media.Artist().map(|a| a.to_string()).unwrap_or_default(),
+        album: media.AlbumTitle().map(|a| a.to_string()).unwrap_or_default(),
     };
     (!track.title.is_empty()).then_some(track)
 }
 
-/// Saves the cover art once per album.
-fn save_cover(s: &Session, path: &std::path::Path) {
-    if path.exists() {
-        return;
-    }
+/// Saves the cover art that came with the track.
+fn save_cover(media: &Media, path: &std::path::Path) -> Option<()> {
     let bytes = (|| -> windows::core::Result<Vec<u8>> {
-        let props = s.TryGetMediaPropertiesAsync()?.join()?;
-        let stream = props.Thumbnail()?.OpenReadAsync()?.join()?;
+        let stream = media.Thumbnail()?.OpenReadAsync()?.join()?;
         let size = stream.Size()? as u32;
         let reader = DataReader::CreateDataReader(&stream)?;
         reader.LoadAsync(size)?.join()?;
         let mut bytes = vec![0u8; size as usize];
         reader.ReadBytes(&mut bytes)?;
         Ok(bytes)
-    })();
-    if let Ok(bytes) = bytes {
-        if !bytes.is_empty() {
-            let _ = std::fs::write(path, bytes);
-        }
+    })()
+    .ok()?;
+    if bytes.is_empty() {
+        return None;
     }
+    write_atomic(path, &bytes).ok()
 }
 
 pub fn now() -> Ms {
