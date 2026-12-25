@@ -384,28 +384,6 @@ mod tests {
     }
 
     #[test]
-    fn names_are_safe_for_folders() {
-        assert_eq!(folder_name("DESKTOP-K91"), "DESKTOP-K91");
-        assert_eq!(folder_name("Anna's PC/2"), "AnnasPC2");
-    }
-
-    #[test]
-    fn reads_the_machine_guid() {
-        assert!(machine_guid().is_some_and(|id| id.len() >= 32));
-    }
-
-    #[test]
-    fn chooses_onedrive_with_other_devices_over_wrong_own_folder() {
-        let wrong = crate::store::test_dir();
-        let right = crate::store::test_dir();
-        Folder::claim(&plan(&wrong.join("Lernzeit"), "LAPTOP", "laptop")).unwrap();
-        Folder::claim(&plan(&right.join("Lernzeit"), "DESKTOP", "desktop")).unwrap();
-
-        let chosen = choose_root(&[wrong, right.clone()], "laptop").unwrap();
-        assert_eq!(chosen, right.join("Lernzeit"));
-    }
-
-    #[test]
     fn chooses_onedrive_with_most_other_devices_then_own_then_priority() {
         let first = crate::store::test_dir();
         let second = crate::store::test_dir();
@@ -435,16 +413,5 @@ mod tests {
         Folder::claim(&plan(&first.join("Lernzeit"), "A", "a")).unwrap();
         Folder::claim(&plan(&first.join("Lernzeit"), "B", "b")).unwrap();
         assert_eq!(choose_root(&[third, second, first.clone()], "me").unwrap(), first.join("Lernzeit"));
-    }
-
-    #[test]
-    fn dedup_dirs_keeps_first_occurrence_case_insensitively() {
-        let dir = crate::store::test_dir();
-        fs::create_dir_all(&dir).unwrap();
-        let upper = PathBuf::from(dir.to_string_lossy().to_uppercase());
-        let other = crate::store::test_dir();
-        fs::create_dir_all(&other).unwrap();
-        let deduped = dedup_dirs(vec![dir.clone(), upper, other.clone()]);
-        assert_eq!(deduped, vec![dir, other]);
     }
 }

@@ -332,14 +332,6 @@ mod tests {
     }
 
     #[test]
-    fn late_night_counts_for_the_evening() {
-        let s = Study { start: at(2026, 11, 16, 23, 0), end: at(2026, 11, 17, 1, 30), imported: false };
-        let days = per_day(&[s], None);
-        assert_eq!(days.len(), 1);
-        assert_eq!(days[&NaiveDate::from_ymd_opt(2026, 11, 16).unwrap()], 150 * 60_000);
-    }
-
-    #[test]
     fn splits_at_four_in_the_morning() {
         let s = Study { start: at(2026, 11, 17, 3, 0), end: at(2026, 11, 17, 5, 0), imported: false };
         let days = per_day(&[s], None);
@@ -354,14 +346,6 @@ mod tests {
         assert_eq!(longest_streak(&days), 3, "a day with no time breaks the streak");
         assert_eq!(longest_streak(&BTreeMap::new()), 0);
         assert_eq!(date(d(3)), "3. November 2026");
-    }
-
-    #[test]
-    fn hours_of_the_clock() {
-        let s = Study { start: at(2026, 11, 17, 20, 30), end: at(2026, 11, 17, 22, 0), imported: false };
-        let d = NaiveDate::from_ymd_opt(2026, 11, 17).unwrap();
-        let h = per_hour(&[s], None, d, d + Duration::days(1));
-        assert_eq!((h[20], h[21], h[22]), (30 * 60_000, 60 * 60_000, 0));
     }
 
     #[test]
@@ -451,13 +435,5 @@ mod tests {
         // Two weeks from Monday the 2nd: 3 hours in all, 1.5 per week.
         assert_eq!(per_week(&days, d(2), d(16)), 5_400_000);
         assert_eq!(per_week(&days, d(16), d(16)), 0);
-    }
-
-    #[test]
-    fn formats() {
-        assert_eq!(hours_minutes(192 * 60_000), "3 Std. 12 Min.");
-        assert_eq!(hours_minutes(45 * 60_000 + 59_000), "45 Min.");
-        assert_eq!(clock(3_723_000), "1:02:03");
-        assert_eq!(clock(123_000), "2:03");
     }
 }

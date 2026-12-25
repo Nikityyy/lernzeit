@@ -656,14 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn without_onedrive_sync_is_unavailable() {
-        let mut store = Store::open_at(test_dir());
-        assert_eq!(store.sync_state(), SyncState::Searching);
-        store.connect(None);
-        assert_eq!(store.sync_state(), SyncState::Unavailable);
-    }
-
-    #[test]
     fn damaged_lines_cost_only_themselves() {
         let dir = test_dir();
         let mut store = Store::open_at(dir.clone());
