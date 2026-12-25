@@ -98,6 +98,7 @@ pub fn button(ui: &mut Ui, rect: Rect, text: &str, look: ButtonLook, enabled: bo
     let (fill, hover, ink) = match look {
         ButtonLook::Plain => (color::FILL, color::FILL_HOVER, color::LABEL),
         ButtonLook::Accent => (color::ACCENT, color::ACCENT_HOVER, Color::WHITE),
+        ButtonLook::Delete => (color::CARD, color::FILL, color::ACCENT),
     };
     if !enabled {
         ui.rect(rect, 10.0, color::CARD);
@@ -116,6 +117,38 @@ pub fn button(ui: &mut Ui, rect: Rect, text: &str, look: ButtonLook, enabled: bo
 pub enum ButtonLook {
     Plain,
     Accent,
+    /// Red text, for deleting.
+    Delete,
+}
+
+/// Two digits of a time, with arrows above and below them. The chosen one is outlined.
+/// Returns how far the arrows or the mouse wheel move it, and whether it was clicked.
+pub fn digits(ui: &mut Ui, rect: Rect, key: usize, value: u32, step: i32, chosen: bool) -> (i32, bool) {
+    let field = Rect::from_center_size(rect.center(), v2(rect.width(), 44.0));
+    let response = ui.interact(id(("digits", key)), field);
+    if chosen {
+        ui.rect(field, 10.0, color::ACCENT);
+        ui.rect(field.shrink(2.0), 8.0, color::FILL);
+    } else {
+        ui.rect(field, 10.0, if response.hovered { color::FILL_HOVER } else { color::FILL });
+    }
+    ui.text(field.center(), Align::CENTER_CENTER, &format!("{value:02}"), regular(24.0), color::LABEL);
+    ui.hand(&response);
+    let mut by = if response.hovered { ui.input.wheel.round() as i32 } else { 0 };
+    let height = (rect.height() - field.height()) / 2.0;
+    for (up, top) in [(true, rect.top()), (false, field.bottom())] {
+        let area = Rect::from_min_size(v2(rect.left(), top), v2(rect.width(), height));
+        let arrow = ui.interact(id(("arrow", key, up)), area);
+        let (c, y) = (area.center(), if up { -2.5 } else { 2.5 });
+        let ink = if arrow.hovered { color::LABEL } else { color::SECONDARY };
+        ui.line(c + v2(-6.0, -y), c + v2(0.0, y), 2.0, ink);
+        ui.line(c + v2(0.0, y), c + v2(6.0, -y), 2.0, ink);
+        ui.hand(&arrow);
+        if arrow.clicked {
+            by += if up { step } else { -step };
+        }
+    }
+    (by, response.clicked || by != 0)
 }
 
 /// A small text button in grey, for something needed now and then. True when clicked.
@@ -144,15 +177,15 @@ fn chevron_button(ui: &mut Ui, center: V2, key: impl std::hash::Hash, right: boo
     enabled && response.clicked
 }
 
-/// "‹  Diese Woche  ›": steps through time with the buttons or the arrow keys. Returns -1
-/// for a step back, 1 for one forward and 0 for none.
-pub fn stepper(ui: &mut Ui, rect: Rect, key: &str, text: &str, can_go: (bool, bool)) -> i32 {
+/// "‹  Diese Woche  ›": steps through time with the buttons and, with `keys`, the arrow
+/// keys. Returns -1 for a step back, 1 for one forward and 0 for none.
+pub fn stepper(ui: &mut Ui, rect: Rect, key: &str, text: &str, can_go: (bool, bool), keys: bool) -> i32 {
     ui.text(rect.center(), Align::CENTER_CENTER, text, semibold(15.0), color::LABEL);
     let back = chevron_button(ui, v2(rect.left() + 16.0, rect.center().y), (key, "back"), false, can_go.0);
     let forward = chevron_button(ui, v2(rect.right() - 16.0, rect.center().y), (key, "forward"), true, can_go.1);
-    if back || (can_go.0 && ui.key(Key::Left)) {
+    if back || (keys && can_go.0 && ui.key(Key::Left)) {
         -1
-    } else if forward || (can_go.1 && ui.key(Key::Right)) {
+    } else if forward || (keys && can_go.1 && ui.key(Key::Right)) {
         1
     } else {
         0
@@ -161,10 +194,16 @@ pub fn stepper(ui: &mut Ui, rect: Rect, key: &str, text: &str, can_go: (bool, bo
 
 /// A small grey heading above a card.
 pub fn section(ui: &mut Ui, col: &mut Column, text: &str) {
+    section_with(ui, col, text, "");
+}
+
+/// A heading with something at its right, such as a total.
+pub fn section_with(ui: &mut Ui, col: &mut Column, text: &str, right: &str) {
     // 24 above, 6 below: the heading belongs to the card under it.
     col.space(24.0);
     let rect = col.next(16.0);
     ui.text(rect.left_center() + v2(ROW_INSET, 0.0), Align::LEFT_CENTER, text, regular(13.0), color::SECONDARY);
+    ui.text(rect.right_center() - v2(ROW_INSET, 0.0), Align::RIGHT_CENTER, right, regular(13.0), color::SECONDARY);
     col.space(6.0);
 }
 

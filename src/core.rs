@@ -9,7 +9,7 @@
 //! - While the PC sleeps, nothing counts: the timer pauses where the PC fell asleep.
 //! - Music heard while the timer runs goes into the listening stats.
 
-use crate::edit::{last, without};
+use crate::edit::{last, moved, without, Span};
 use crate::store::{Kind, Listen, Ms, SpaceMode, Store, Study};
 use serde::{Deserialize, Serialize};
 
@@ -183,6 +183,19 @@ impl Core {
         let studied = crate::stats::within(&self.store.study, None, day, now);
         let spans = if by > 0 { last(&without((day, now), &studied), by) } else { last(&studied, -by) };
         let changes: Vec<_> = spans.into_iter().map(|span| (by > 0, span)).collect();
+        self.store.correct(&changes, now);
+        self.continue_today(now);
+    }
+
+    /// Moves the ends of a session in the list, adds one (without `old`) or deletes one
+    /// (without `new`).
+    pub fn edit_session(&mut self, old: Option<Span>, new: Option<Span>, now: Ms) {
+        let changes = match (old, new) {
+            (Some(old), Some(new)) => moved(old, new),
+            (Some(old), None) => vec![(false, old)],
+            (None, Some(new)) => vec![(true, new)],
+            (None, None) => return,
+        };
         self.store.correct(&changes, now);
         self.continue_today(now);
     }

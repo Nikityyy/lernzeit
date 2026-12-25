@@ -2,6 +2,7 @@
 
 pub mod geom;
 pub mod kit;
+mod sessions;
 mod theme;
 
 use crate::core::{Command, Core, PausedBy, Run};
@@ -31,6 +32,8 @@ enum Page {
     Timer,
     Stats,
     Settings,
+    Sessions,
+    Editor,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -52,6 +55,9 @@ pub struct App {
     range: Range,
     /// How many weeks, months or years before the current one the statistics show.
     back: u32,
+    /// How many weeks before the current one the session list shows.
+    sessions_back: u32,
+    editor: Option<sessions::Editor>,
     covers: HashMap<String, Rc<Image>>,
     quitting: Arc<AtomicBool>,
     tray: Tray,
@@ -137,10 +143,12 @@ impl App {
         Self {
             core,
             remote,
-            page: [Page::Timer, Page::Stats, Page::Settings].get(page as usize).copied().unwrap_or(Page::Timer),
+            page: [Page::Timer, Page::Stats, Page::Settings, Page::Sessions].get(page as usize).copied().unwrap_or(Page::Timer),
             back_to: Page::Timer,
             range: RANGES.get(range as usize).copied().unwrap_or(Range::Week),
             back: 0,
+            sessions_back: 0,
+            editor: None,
             covers: HashMap::new(),
             quitting,
             tray,
@@ -171,7 +179,8 @@ impl App {
         let handover = update::Handover {
             core: core.hand_over(now),
             window: update::window_state(window),
-            page: self.page as u8,
+            // A session being changed is left as it was.
+            page: if self.page == Page::Editor { Page::Sessions } else { self.page } as u8,
             range: self.range as u8,
         };
         match update::hand_over(&staged, &handover, core.store.dir()) {
@@ -260,7 +269,7 @@ impl crate::win::window::App for App {
 
     fn ui(&mut self, ui: &mut Ui, screen: Rect) {
         let now = now();
-        if self.page != Page::Settings && ui.input.space {
+        if !matches!(self.page, Page::Settings | Page::Editor) && ui.input.space {
             let mut core = self.core.lock().unwrap();
             let settings = &core.store.settings;
             let mode = if ui.input.shift { settings.shift_space } else { settings.space };
@@ -278,6 +287,8 @@ impl crate::win::window::App for App {
         match self.page {
             Page::Timer => self.timer_page(ui, area, now),
             Page::Stats => self.stats_page(ui, area, now),
+            Page::Sessions => self.sessions_page(ui, area, now),
+            Page::Editor => self.editor_page(ui, area, now),
             Page::Settings => ui.scroll(id("settings"), area, |ui, top| {
                 let mut col = Column::new(area.left(), top, area.width(), SPACING);
                 self.settings_page(ui, &mut col);
@@ -308,17 +319,22 @@ impl crate::win::window::App for App {
 
 impl App {
     fn top_bar(&mut self, ui: &mut Ui, rect: Rect) {
-        if self.page == Page::Settings {
-            if theme::back_button(ui, rect).clicked {
-                self.page = self.back_to;
+        let title = match (self.page, &self.editor) {
+            (Page::Settings, _) => Some(("Einstellungen", self.back_to)),
+            (Page::Editor, Some(editor)) => Some((editor.title(), Page::Sessions)),
+            _ => None,
+        };
+        if let Some((title, back_to)) = title {
+            if theme::back_button(ui, rect).clicked || (self.page == Page::Settings && ui.key(Key::Escape)) {
+                self.page = back_to;
             }
-            ui.text(rect.center(), Align::CENTER_CENTER, "Einstellungen", semibold(15.0), color::LABEL);
+            ui.text(rect.center(), Align::CENTER_CENTER, title, semibold(15.0), color::LABEL);
             return;
         }
-        let middle = Rect::from_center_size(rect.center(), v2(200.0, 32.0));
-        let current = if self.page == Page::Timer { 0 } else { 1 };
-        let chosen = theme::segmented(ui, middle, &["Timer", "Statistik"], current);
-        self.page = if chosen == 0 { Page::Timer } else { Page::Stats };
+        let middle = Rect::from_center_size(rect.center(), v2(240.0, 32.0));
+        const TABS: [Page; 3] = [Page::Timer, Page::Stats, Page::Sessions];
+        let current = TABS.iter().position(|&page| page == self.page).unwrap_or(0);
+        self.page = TABS[theme::segmented(ui, middle, &["Timer", "Statistik", "Sitzungen"], current)];
         if self.updater.enabled() {
             self.update_button(ui, Rect::from_min_size(rect.min, v2(32.0, rect.height())));
         }
@@ -570,7 +586,7 @@ impl App {
         let current = self.back == 0;
         let (name, dates) = range_names(range, from, to, self.back);
         if range != Range::All {
-            let step = theme::stepper(ui, col.next(32.0), "range", &name, (first < from, !current));
+            let step = theme::stepper(ui, col.next(32.0), "range", &name, (first < from, !current), true);
             self.back = self.back.saturating_add_signed(-step);
             col.space(6.0);
         }

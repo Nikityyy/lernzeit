@@ -605,6 +605,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 VK_DOWN => Some(Key::Down),
                 VK_RETURN => Some(Key::Enter),
                 VK_ESCAPE => Some(Key::Escape),
+                VK_TAB => Some(Key::Tab),
+                VIRTUAL_KEY(code @ 0x30..=0x39) => Some(Key::Digit(u32::from(code) - 0x30)),
+                VIRTUAL_KEY(code @ 0x60..=0x69) => Some(Key::Digit(u32::from(code) - 0x60)),
                 _ => None,
             };
             if let Some(key) = key {

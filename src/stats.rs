@@ -65,6 +65,67 @@ pub fn studied(study: &[Study], open: Option<Span>, from: NaiveDate, to: NaiveDa
     within(study, open, day_start(from), day_start(to)).into_iter().map(|(start, end)| end - start).sum()
 }
 
+/// Stretches with less than this between them are one session, with a short pause.
+const SESSION_PAUSE: Ms = 5 * 60_000;
+
+/// A row of the session list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Session {
+    pub start: Ms,
+    pub end: Ms,
+    /// The time studied in it, without the pauses.
+    pub studied: Ms,
+    /// The timer still runs in it.
+    pub open: bool,
+}
+
+/// The sessions on the days `from..to`, for each day that has any, latest first. Like all
+/// time, one across 04:00 is split between its days.
+pub fn sessions(study: &[Study], open: Option<Span>, from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, Vec<Session>)> {
+    let all = within(study, open, day_start(from), day_start(to));
+    let mut days = Vec::new();
+    for day in from.iter_days().take_while(|&day| day < to) {
+        let (from, to) = (day_start(day), day_start(day + Duration::days(1)));
+        let mut sessions: Vec<Session> = Vec::new();
+        for &(start, end) in all.iter().filter(|s| s.1 > from && s.0 < to) {
+            let (start, end) = (start.max(from), end.min(to));
+            let runs = open.is_some_and(|open| open.0 < end && end == open.1);
+            match sessions.last_mut() {
+                Some(last) if start - last.end < SESSION_PAUSE => {
+                    *last = Session { end, studied: last.studied + end - start, open: runs, ..*last };
+                }
+                _ => sessions.push(Session { start, end, studied: end - start, open: runs }),
+            }
+        }
+        if !sessions.is_empty() {
+            sessions.reverse();
+            days.push((day, sessions));
+        }
+    }
+    days.reverse();
+    days
+}
+
+/// When the clock shows `hour:minute` on the study day `day`; before 04:00 that is on the
+/// next date. A time skipped as the clocks go forward counts as the moment they do.
+pub fn time_on(day: NaiveDate, hour: u32, minute: u32) -> Ms {
+    let date = if hour < DAY_STARTS_AT { day + Duration::days(1) } else { day };
+    let at = |minutes: i64| Local.from_local_datetime(&(date.and_time(chrono::NaiveTime::MIN) + Duration::minutes(minutes))).earliest();
+    let minutes = i64::from(hour * 60 + minute);
+    (minutes..minutes + 180).find_map(at).map_or_else(|| day_start(day), |t| t.timestamp_millis())
+}
+
+/// The session on the study day `day` between two times of the clock, given as hour and
+/// minute. It may go on past 04:00 into the next study day, but then for 12 hours at most,
+/// as an end before the start is more likely a mistake.
+pub fn session_times(day: NaiveDate, start: (u32, u32), end: (u32, u32)) -> Option<Span> {
+    let next = day + Duration::days(1);
+    let start = time_on(day, start.0, start.1);
+    let same_day = time_on(day, end.0, end.1);
+    let end = if same_day > start { same_day } else { time_on(next, end.0, end.1) };
+    (end <= day_start(next) || end - start <= 12 * 3_600_000).then_some((start, end))
+}
+
 /// Milliseconds studied on each day, with stretches split at 04:00.
 pub fn per_day(study: &[Study], open: Option<Span>) -> BTreeMap<NaiveDate, Ms> {
     let mut days = BTreeMap::new();
@@ -185,6 +246,21 @@ pub fn longest_streak(days: &BTreeMap<NaiveDate, Ms>) -> u32 {
 
 const MONTHS: [&str; 12] =
     ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
+
+/// "14:03"
+pub fn time(ms: Ms) -> String {
+    local(ms).format("%H:%M").to_string()
+}
+
+/// "Heute", "Gestern" or "Montag, 2. März".
+pub fn day_name(day: NaiveDate, today: NaiveDate) -> String {
+    const DAYS: [&str; 7] = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
+    match (today - day).num_days() {
+        0 => "Heute".to_owned(),
+        1 => "Gestern".to_owned(),
+        _ => format!("{}, {}. {}", DAYS[day.weekday().num_days_from_monday() as usize], day.day(), MONTHS[day.month0() as usize]),
+    }
+}
 
 /// "3. März 2026"
 pub fn date(day: NaiveDate) -> String {
@@ -310,6 +386,38 @@ mod tests {
             assert_eq!(study_day(ms), (local(ms).naive_local() - Duration::hours(4)).date(), "at {ms}");
             ms += 37 * 60_000;
         }
+    }
+
+    #[test]
+    fn sessions_join_short_pauses_and_split_days() {
+        let s = |d0, h0, m0, d1, h1, m1| Study { start: at(2026, 11, d0, h0, m0), end: at(2026, 11, d1, h1, m1), imported: false };
+        let study = [s(16, 23, 0, 17, 4, 30), s(17, 9, 0, 17, 10, 0), s(17, 10, 3, 17, 11, 0), s(17, 11, 5, 17, 11, 30)];
+        let open = Some((at(2026, 11, 17, 11, 32), at(2026, 11, 17, 11, 40)));
+        let d = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        let days = sessions(&study, open, d(16), d(23));
+        let rows: Vec<_> = days
+            .iter()
+            .flat_map(|(day, sessions)| sessions.iter().map(|s| (day.day(), time(s.start), time(s.end), s.studied / 60_000, s.open)))
+            .collect();
+        let row = |day, start: &str, end: &str, minutes, open| (day, start.to_owned(), end.to_owned(), minutes, open);
+        assert_eq!(rows, vec![
+            row(17, "11:05", "11:40", 33, true),
+            row(17, "09:00", "11:00", 117, false),
+            row(17, "04:00", "04:30", 30, false),
+            row(16, "23:00", "04:00", 300, false),
+        ]);
+    }
+
+    #[test]
+    fn times_belong_to_the_study_day() {
+        let d = NaiveDate::from_ymd_opt(2026, 11, 17).unwrap();
+        assert_eq!((time_on(d, 4, 0), time_on(d, 23, 5)), (day_start(d), at(2026, 11, 17, 23, 5)));
+        assert_eq!(time_on(d, 3, 59), at(2026, 11, 18, 3, 59), "after midnight it is still the same study day");
+        let night = |end| session_times(d, (23, 0), end).map(|(start, end)| (time(start), end));
+        assert_eq!(night((4, 0)), Some(("23:00".into(), at(2026, 11, 18, 4, 0))));
+        assert_eq!(night((5, 0)), Some(("23:00".into(), at(2026, 11, 18, 5, 0))), "on into the next study day");
+        assert_eq!(night((22, 0)), None, "the end is before the start");
+        assert_eq!(session_times(d, (3, 0), (5, 0)), Some((at(2026, 11, 18, 3, 0), at(2026, 11, 18, 5, 0))));
     }
 
     #[test]

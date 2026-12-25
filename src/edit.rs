@@ -103,6 +103,21 @@ pub fn last(spans: &[Span], mut amount: Ms) -> Vec<Span> {
     taken
 }
 
+/// The corrections that turn the session `old` into `new`. Only the ends move, so a
+/// pause inside the session stays one.
+pub fn moved(old: Span, new: Span) -> Vec<(bool, Span)> {
+    if new.1 <= old.0 || old.1 <= new.0 {
+        return vec![(false, old), (true, new)];
+    }
+    let mut changes = Vec::new();
+    for (from, to, earlier_adds) in [(old.0, new.0, true), (old.1, new.1, false)] {
+        if from != to {
+            changes.push(((to < from) == earlier_adds, (from.min(to), from.max(to))));
+        }
+    }
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +137,13 @@ mod tests {
         assert_eq!(last(&studied, 15), vec![(40, 50), (25, 30)]);
         assert_eq!(last(&studied, 99).len(), 3, "no more than there is");
         assert_eq!(without((5, 60), &studied), vec![(10, 20), (30, 40), (50, 60)]);
+    }
+
+    #[test]
+    fn moving_a_session_keeps_the_pauses_inside() {
+        assert_eq!(moved((10, 50), (5, 40)), vec![(true, (5, 10)), (false, (40, 50))]);
+        assert_eq!(moved((10, 50), (20, 60)), vec![(false, (10, 20)), (true, (50, 60))]);
+        assert_eq!(moved((10, 50), (50, 60)), vec![(false, (10, 50)), (true, (50, 60))]);
+        assert_eq!(moved((10, 50), (10, 50)), vec![]);
     }
 }

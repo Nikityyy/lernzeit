@@ -16,6 +16,8 @@ pub enum Key {
     Down,
     Enter,
     Escape,
+    Tab,
+    Digit(u32),
 }
 
 /// The pointer and keys since the last frame.
