@@ -108,13 +108,13 @@ fn run(core: Arc<Mutex<Core>>, tx: Sender<Wake>, rx: Receiver<Wake>, changed: im
 
         let new_track = session.as_ref().and_then(|(s, _)| read_track(s));
         if new_track != track {
-            let mut core = core.lock().unwrap();
             if let (Some(t), Some((s, _))) = (&new_track, &session) {
-                save_cover(s, &core.store.cover_path(&t.cover_key()));
+                // Fetching a cover takes a moment, in which the window must not wait.
+                let path = core.lock().unwrap().store.cover_path(&t.cover_key());
+                save_cover(s, &path);
             }
             track = new_track.clone();
-            core.spotify_track(new_track, now);
-            drop(core);
+            core.lock().unwrap().spotify_track(new_track, now);
             changed();
         }
 
