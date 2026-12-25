@@ -17,12 +17,12 @@ use crate::win::window::{self, Waker};
 use crate::win::{autostart, image};
 use chrono::{Datelike, Duration, NaiveDate};
 use geom::{v2, Color, Rect};
-use kit::{id, light, regular, semibold, Align, Column, Ui};
+use kit::{id, light, regular, semibold, Align, Column, Key, Ui};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use theme::{color, label, label_centered, UpdateLook, ROW_MIN, SPACING, SPACING_X};
+use theme::{color, label, label_centered, ButtonLook, UpdateLook, ROW_MIN, SPACING, SPACING_X};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenEventW, SetEvent, WaitForSingleObject, INFINITE, SYNCHRONIZATION_SYNCHRONIZE};
 
@@ -66,6 +66,8 @@ pub struct App {
     sync_wake: std::sync::mpsc::Sender<()>,
     updater: Updater,
     install: Install,
+    /// The change to today's time being chosen, not made yet.
+    adjust: Option<Ms>,
     /// When the check mark for "up to date" turns back into the arrow.
     current_until: Option<f64>,
     /// The last CSV export could not be written.
@@ -151,6 +153,7 @@ impl App {
             sync_wake,
             updater,
             install: Install::No,
+            adjust: None,
             current_until: None,
             export_failed: false,
             waker: waker.clone(),
@@ -382,6 +385,7 @@ impl App {
         let playing = core.music_playing(now);
         let track = core.track.clone();
         let unsaved = core.store.unsaved();
+        let most = core.adjustable(now);
         drop(core);
 
         // The cards sit at the bottom; the timer is centred in the space above them.
@@ -399,17 +403,26 @@ impl App {
             Run::Paused { by: PausedBy::Spotify } => "Pausiert · Musik aus",
             Run::Paused { by: PausedBy::Sleep } => "Pausiert · PC hat geschlafen",
         };
-        label_centered(ui, &mut timer, status, regular(15.0), color::SECONDARY);
         let is_running = matches!(run, Run::Running { .. });
-        big_clock(ui, &mut timer, &clock(today), is_running);
-        timer.space(20.0);
-        let tip = if is_running { "Pausieren (Leertaste)" } else { "Starten (Leertaste)" };
-        let slot = timer.next(76.0);
-        let button = theme::play_button(ui, Rect::from_center_size(slot.center(), v2(76.0, 76.0)), "play", color::ACCENT, color::ACCENT_HOVER, Color::WHITE, is_running);
-        ui.tooltip(&button, tip);
-        if button.clicked {
-            let command = self.core.lock().unwrap().toggle(now);
-            self.send(command);
+        if let Some(by) = self.adjust {
+            self.adjust_panel(ui, &mut timer, by, today, most, now);
+        } else {
+            label_centered(ui, &mut timer, status, regular(15.0), color::SECONDARY);
+            big_clock(ui, &mut timer, &clock(today), is_running);
+            timer.space(20.0);
+            let tip = if is_running { "Pausieren (Leertaste)" } else { "Starten (Leertaste)" };
+            let slot = timer.next(76.0);
+            let button = theme::play_button(ui, Rect::from_center_size(slot.center(), v2(76.0, 76.0)), "play", color::ACCENT, color::ACCENT_HOVER, Color::WHITE, is_running);
+            ui.tooltip(&button, tip);
+            if button.clicked {
+                let command = self.core.lock().unwrap().toggle(now);
+                self.send(command);
+            }
+            timer.space(18.0);
+            let slot = timer.next(30.0);
+            if theme::quiet_button(ui, slot.center(), "Zeit anpassen") {
+                self.adjust = Some(0);
+            }
         }
         let timer_height = timer.y - timer_top;
 
@@ -474,6 +487,60 @@ impl App {
             self.timer_height = timer_height;
             ui.discard = true;
         }
+    }
+
+    /// In place of the button, for when you forgot to start or stop the timer: choose how
+    /// many minutes to add or take out. The clock shows what comes out, and nothing changes
+    /// until it is confirmed.
+    fn adjust_panel(&mut self, ui: &mut Ui, col: &mut Column, by: Ms, today: Ms, (most_out, most_in): (Ms, Ms), now: Ms) {
+        const MINUTE: Ms = 60_000;
+        let mut by = by;
+        let title = match by {
+            0 => "Vergessen zu starten oder zu stoppen?".to_owned(),
+            _ => stats::change(by),
+        };
+        let (font, ink) = if by == 0 { (regular(15.0), color::SECONDARY) } else { (semibold(15.0), color::ACCENT) };
+        label_centered(ui, col, &title, font, ink);
+        big_clock(ui, col, &clock(today + by), by != 0);
+        col.space(22.0);
+
+        let row = col.next(40.0);
+        let steps = [-15, -5, -1, 1, 5, 15];
+        let (gap, wide) = (6.0, 20.0);
+        let width = ((row.width() - wide - 4.0 * gap) / 6.0).min(52.0);
+        let mut x = row.center().x - (6.0 * width + wide + 4.0 * gap) / 2.0;
+        for (i, minutes) in steps.into_iter().enumerate() {
+            let rect = Rect::from_min_size(v2(x, row.top()), v2(width, row.height()));
+            let left = if minutes < 0 { by > -most_out } else { by < most_in };
+            let text = format!("{}{}", if minutes < 0 { "−" } else { "+" }, i32::abs(minutes));
+            if theme::button(ui, rect, &text, ButtonLook::Plain, left) {
+                by += Ms::from(minutes) * MINUTE;
+            }
+            x += width + if i == 2 { wide } else { gap };
+        }
+        if ui.key(Key::Up) {
+            by += MINUTE;
+        }
+        if ui.key(Key::Down) {
+            by -= MINUTE;
+        }
+        // After reaching the most there is, the next step goes by whole minutes again.
+        self.adjust = Some(by.clamp(-most_out, most_in));
+
+        col.space(14.0);
+        let row = col.next(44.0);
+        let half = v2((6.0 * width + wide + 4.0 * gap - 10.0) / 2.0, row.height());
+        let cancel = Rect::from_min_size(v2(row.center().x - half.x - 5.0, row.top()), half);
+        let apply = Rect::from_min_size(v2(row.center().x + 5.0, row.top()), half);
+        if theme::button(ui, cancel, "Abbrechen", ButtonLook::Plain, true) || ui.key(Key::Escape) {
+            self.adjust = None;
+        }
+        if theme::button(ui, apply, "Übernehmen", ButtonLook::Accent, by != 0) || (by != 0 && ui.key(Key::Enter)) {
+            self.core.lock().unwrap().adjust(by.clamp(-most_out, most_in), now);
+            self.adjust = None;
+        }
+        // As tall as the button it replaces, so the clock stays where it is.
+        col.space(24.0);
     }
 
     // ---------------------------------------------------------------- Stats

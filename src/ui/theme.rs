@@ -92,6 +92,43 @@ pub fn chevron(ui: &mut Ui, right_center: V2) {
     ui.line(c, c + v2(-5.0, 6.0), 2.0, color::TERTIARY);
 }
 
+/// A button with a label. Disabled, it is faint and cannot be clicked. True when clicked.
+pub fn button(ui: &mut Ui, rect: Rect, text: &str, look: ButtonLook, enabled: bool) -> bool {
+    let response = ui.interact(id(("button", text)), rect);
+    let (fill, hover, ink) = match look {
+        ButtonLook::Plain => (color::FILL, color::FILL_HOVER, color::LABEL),
+        ButtonLook::Accent => (color::ACCENT, color::ACCENT_HOVER, Color::WHITE),
+    };
+    if !enabled {
+        ui.rect(rect, 10.0, color::CARD);
+        ui.text(rect.center(), Align::CENTER_CENTER, text, semibold(15.0), color::TERTIARY);
+        return false;
+    }
+    let scale = ui.animate(response.id, if response.down { 0.97 } else { 1.0 }, 0.08);
+    let shown = Rect::from_center_size(rect.center(), v2(rect.width(), rect.height()) * scale);
+    ui.rect(shown, 10.0, if response.hovered { hover } else { fill });
+    ui.text(rect.center(), Align::CENTER_CENTER, text, semibold(15.0), ink);
+    ui.hand(&response);
+    response.clicked
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ButtonLook {
+    Plain,
+    Accent,
+}
+
+/// A small text button in grey, for something needed now and then. True when clicked.
+pub fn quiet_button(ui: &mut Ui, center: V2, text: &str) -> bool {
+    let size = v2(ui.text_size(text, regular(13.0)).x + 28.0, 30.0);
+    let rect = Rect::from_center_size(center, size);
+    let response = ui.interact(id(("quiet", text)), rect);
+    ui.rect(rect, 15.0, if response.hovered { color::FILL_HOVER } else { color::CARD });
+    ui.text(rect.center(), Align::CENTER_CENTER, text, regular(13.0), if response.hovered { color::LABEL } else { color::SECONDARY });
+    ui.hand(&response);
+    response.clicked
+}
+
 /// A round button with a chevron to the left or right. Disabled, it only shows where it
 /// would be.
 fn chevron_button(ui: &mut Ui, center: V2, key: impl std::hash::Hash, right: bool, enabled: bool) -> bool {

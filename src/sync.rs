@@ -1,13 +1,14 @@
 //! Shares the history between devices through OneDrive, with no server.
 //!
-//! `%APPDATA%\Lernzeit` stays the master copy. Each device copies its own `study.jsonl`
-//! and `listening.jsonl` into `OneDrive\Lernzeit\<device>\` after every change and only
+//! `%APPDATA%\Lernzeit` stays the master copy. Each device copies its own `study.jsonl`,
+//! `listening.jsonl` and `corrections.jsonl` into `OneDrive\Lernzeit\<device>\` after every change and only
 //! reads the folders of the other devices, so every file has exactly one writer and
 //! OneDrive never has a conflict to solve. A `device.json` in each folder names the
 //! Windows installation it belongs to, so a renamed PC keeps its folder and two PCs with
 //! the same name get `NAME` and `NAME-2`.
 
 use crate::core::Core;
+use crate::edit::Correction;
 use crate::store::{read_lines, write_atomic, Listen, Study, SyncState};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -23,7 +24,7 @@ use windows::Win32::System::Registry::{
 };
 
 /// The files a device shares. Settings, the running stretch and covers stay local.
-pub const SHARED: [&str; 2] = ["study.jsonl", "listening.jsonl"];
+pub const SHARED: [&str; 3] = ["study.jsonl", "listening.jsonl", "corrections.jsonl"];
 const DEVICE: &str = "device.json";
 /// How often the other devices' files are checked for changes.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -243,6 +244,7 @@ impl Folder {
             others.devices += 1;
             others.study.extend(shared.study);
             others.listening.extend(shared.listening);
+            others.corrections.extend(shared.corrections);
         }
         others
     }
@@ -252,11 +254,16 @@ impl Folder {
 pub struct Shared {
     pub study: Vec<Study>,
     pub listening: Vec<Listen>,
+    pub corrections: Vec<Correction>,
 }
 
 impl Shared {
     fn read(dir: &Path) -> Self {
-        Self { study: read_lines(&dir.join(SHARED[0])), listening: read_lines(&dir.join(SHARED[1])) }
+        Self {
+            study: read_lines(&dir.join(SHARED[0])),
+            listening: read_lines(&dir.join(SHARED[1])),
+            corrections: read_lines(&dir.join(SHARED[2])),
+        }
     }
 }
 
@@ -264,6 +271,7 @@ impl Shared {
 pub struct Others {
     pub study: Vec<Study>,
     pub listening: Vec<Listen>,
+    pub corrections: Vec<Correction>,
     pub devices: usize,
 }
 

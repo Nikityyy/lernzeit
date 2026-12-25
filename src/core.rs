@@ -9,6 +9,7 @@
 //! - While the PC sleeps, nothing counts: the timer pauses where the PC fell asleep.
 //! - Music heard while the timer runs goes into the listening stats.
 
+use crate::edit::{last, without};
 use crate::store::{Kind, Listen, Ms, SpaceMode, Store, Study};
 use serde::{Deserialize, Serialize};
 
@@ -157,6 +158,33 @@ impl Core {
         let open = self.running_since().map(|since| (since, now));
         let day = crate::stats::study_day(now);
         crate::stats::studied(&self.store.study, open, day, day + chrono::Duration::days(1))
+    }
+
+    /// The most time that can be taken out of today, and added to it up to now.
+    pub fn adjustable(&self, now: Ms) -> (Ms, Ms) {
+        let today = self.today(now);
+        let passed = now - crate::stats::day_start(crate::stats::study_day(now));
+        (today, (passed - today).max(0))
+    }
+
+    /// Changes today's study time by hand, for when you forgot to start or stop the timer.
+    /// Added time goes where nothing counts yet, latest first; time taken out is what was
+    /// studied last. A running timer keeps running.
+    pub fn adjust(&mut self, by: Ms, now: Ms) {
+        self.check_in(now);
+        // Corrections apply to closed stretches, so a new one starts here.
+        if let Some(since) = self.running_since().filter(|since| now - since >= 1000) {
+            self.close_study(since, now);
+            self.run = Run::Running { since: now };
+            self.last_mark = now;
+            self.store.mark_running(now, now);
+        }
+        let day = crate::stats::day_start(crate::stats::study_day(now));
+        let studied = crate::stats::within(&self.store.study, None, day, now);
+        let spans = if by > 0 { last(&without((day, now), &studied), by) } else { last(&studied, -by) };
+        let changes: Vec<_> = spans.into_iter().map(|span| (by > 0, span)).collect();
+        self.store.correct(&changes, now);
+        self.continue_today(now);
     }
 
     /// The song or podcast heard right now, as far as it has played, for the top lists.
@@ -448,6 +476,34 @@ mod tests {
         c.spotify_playing(true, HOURS + 1000);
         assert_eq!(c.run, Run::Paused { by: PausedBy::Sleep });
         assert_eq!(c.store.study[0].end, 75_000);
+    }
+
+    #[test]
+    fn minutes_added_or_taken_out_change_today() {
+        use chrono::TimeZone;
+        const MIN: Ms = 60_000;
+        let noon = chrono::Local.with_ymd_and_hms(2026, 11, 17, 12, 0, 0).unwrap().timestamp_millis();
+        // Forgot to start: ten minutes more, around the five studied before.
+        let mut c = core();
+        c.store.add_study(Study { start: noon - 7 * MIN, end: noon - 2 * MIN, imported: false });
+        c.toggle(noon);
+        c.adjust(10 * MIN, noon + MIN);
+        assert_eq!(c.today(noon + MIN), 16 * MIN);
+        assert_eq!(crate::stats::within(&c.store.study, None, 0, noon + MIN), vec![(noon - 15 * MIN, noon + MIN)]);
+        assert_eq!(c.run, Run::Running { since: noon + MIN }, "still running");
+        // Forgot to stop: it takes out what came last and carries on from now.
+        c.tick(noon + 2 * MIN);
+        c.adjust(-4 * MIN, noon + 2 * MIN);
+        assert_eq!(c.today(noon + 3 * MIN), 14 * MIN);
+        // Never more than there is, or than the day had.
+        c.adjust(-99 * MIN, noon + 3 * MIN);
+        assert_eq!(c.today(noon + 3 * MIN), 0);
+        c.adjust(1000 * MIN, noon + 3 * MIN);
+        assert_eq!((c.today(noon + 3 * MIN), c.adjustable(noon + 3 * MIN)), (483 * MIN, (483 * MIN, 0)));
+
+        let mut fresh = core();
+        fresh.adjust(20 * MIN, noon);
+        assert_eq!((fresh.today(noon), fresh.run), (20 * MIN, Run::Paused { by: PausedBy::You }));
     }
 
     #[test]

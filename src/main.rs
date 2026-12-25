@@ -2,13 +2,15 @@
 
 //! Lernzeit: a study timer with Spotify sync and study statistics.
 //!
-//! - `core`, `store`, `stats`, `sync`, `clock` and `export` keep and evaluate the history.
+//! - `core`, `store`, `stats`, `edit`, `sync`, `clock` and `export` keep, evaluate and
+//!   correct the history.
 //! - `spotify` follows playback; `update` replaces the app with a newer release.
 //! - `ui` lays out and draws the window; `win` is everything Windows-specific: the
 //!   window, Direct2D drawing, the tray icon and the taskbar timer.
 
 mod clock;
 mod core;
+mod edit;
 mod export;
 mod install;
 mod spotify;

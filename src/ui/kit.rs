@@ -12,6 +12,10 @@ use std::rc::Rc;
 pub enum Key {
     Left,
     Right,
+    Up,
+    Down,
+    Enter,
+    Escape,
 }
 
 /// The pointer and keys since the last frame.

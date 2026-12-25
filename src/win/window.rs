@@ -601,6 +601,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             let key = match VIRTUAL_KEY(wparam.0 as u16) {
                 VK_LEFT => Some(Key::Left),
                 VK_RIGHT => Some(Key::Right),
+                VK_UP => Some(Key::Up),
+                VK_DOWN => Some(Key::Down),
+                VK_RETURN => Some(Key::Enter),
+                VK_ESCAPE => Some(Key::Escape),
                 _ => None,
             };
             if let Some(key) = key {

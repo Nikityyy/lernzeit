@@ -3,6 +3,7 @@
 //! A study day runs from 04:00 to 04:00 local time, so a session from 23:00 to 01:30
 //! belongs to the evening it started in.
 
+use crate::edit::{join, Span};
 use crate::store::{Kind, Listen, Ms, Study};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
 use std::collections::{BTreeMap, HashMap};
@@ -51,16 +52,21 @@ pub fn monday(day: NaiveDate) -> NaiveDate {
     day - Duration::days(day.weekday().num_days_from_monday() as i64)
 }
 
-/// Milliseconds studied on the days `from..to`. Unlike [`per_day`], this looks only at
+/// The time studied from `from` until `to`, oldest first, overlaps joined. It looks only at
 /// the stretches in that time, so it stays cheap enough to run every frame.
-pub fn studied(study: &[Study], open: Option<(Ms, Ms)>, from: NaiveDate, to: NaiveDate) -> Ms {
-    let (from, to) = (day_start(from), day_start(to));
+pub fn within(study: &[Study], open: Option<Span>, from: Ms, to: Ms) -> Vec<Span> {
     let inside: Vec<Study> = study.iter().filter(|s| s.end > from && s.start < to).copied().collect();
-    spans(&inside, open).into_iter().map(|(start, end)| (end.min(to) - start.max(from)).max(0)).sum()
+    let clipped = spans(&inside, open).into_iter().map(|(start, end)| (start.max(from), end.min(to)));
+    clipped.filter(|(start, end)| end > start).collect()
+}
+
+/// Milliseconds studied on the days `from..to`.
+pub fn studied(study: &[Study], open: Option<Span>, from: NaiveDate, to: NaiveDate) -> Ms {
+    within(study, open, day_start(from), day_start(to)).into_iter().map(|(start, end)| end - start).sum()
 }
 
 /// Milliseconds studied on each day, with stretches split at 04:00.
-pub fn per_day(study: &[Study], open: Option<(Ms, Ms)>) -> BTreeMap<NaiveDate, Ms> {
+pub fn per_day(study: &[Study], open: Option<Span>) -> BTreeMap<NaiveDate, Ms> {
     let mut days = BTreeMap::new();
     for (mut start, end) in spans(study, open) {
         while start < end {
@@ -74,7 +80,7 @@ pub fn per_day(study: &[Study], open: Option<(Ms, Ms)>) -> BTreeMap<NaiveDate, M
 }
 
 /// Milliseconds studied in each hour of the clock (0 to 23) on days in `from..to`.
-pub fn per_hour(study: &[Study], open: Option<(Ms, Ms)>, from: NaiveDate, to: NaiveDate) -> [Ms; 24] {
+pub fn per_hour(study: &[Study], open: Option<Span>, from: NaiveDate, to: NaiveDate) -> [Ms; 24] {
     let mut hours = [0; 24];
     let (from, to) = (day_start(from), day_start(to));
     for (start, end) in spans(study, open) {
@@ -203,17 +209,8 @@ pub fn date_range(first: NaiveDate, last: NaiveDate) -> String {
 /// The time covered by the stretches and the open one, oldest first. Stretches that
 /// overlap, such as a timer running on two devices at once or a Clock session imported
 /// next to a Lernzeit one, are joined, so no moment counts twice.
-fn spans(study: &[Study], open: Option<(Ms, Ms)>) -> Vec<(Ms, Ms)> {
-    let mut spans: Vec<_> = study.iter().map(|s| (s.start, s.end)).chain(open).filter(|(start, end)| end > start).collect();
-    spans.sort_unstable();
-    let mut joined: Vec<(Ms, Ms)> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        match joined.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => joined.push((start, end)),
-        }
-    }
-    joined
+fn spans(study: &[Study], open: Option<Span>) -> Vec<Span> {
+    join(study.iter().map(|s| (s.start, s.end)).chain(open).filter(|(start, end)| end > start).collect())
 }
 
 /// "3 Std. 12 Min.", "45 Min.", "0 Min."
@@ -224,6 +221,11 @@ pub fn hours_minutes(ms: Ms) -> String {
         (h, 0) => format!("{h} Std."),
         (h, m) => format!("{h} Std. {m} Min."),
     }
+}
+
+/// "+15 Min." or "−1 Std. 5 Min.", for a change of the study time.
+pub fn change(ms: Ms) -> String {
+    format!("{}{}", if ms < 0 { "−" } else { "+" }, hours_minutes(ms.abs()))
 }
 
 /// "1:02:03" or "2:03" for the running timer.

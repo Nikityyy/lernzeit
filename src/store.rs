@@ -3,14 +3,17 @@
 //!
 //! - `study.jsonl`: one line per stretch of study time.
 //! - `listening.jsonl`: one line per stretch of music or podcast heard while studying.
+//! - `corrections.jsonl`: one line per change made by hand (see `edit`).
 //! - `settings.json`: the settings.
 //! - `running.json`: the stretch in progress, rewritten every 30 seconds, so a crash or
 //!   shutdown loses at most that much.
 //! - `covers/`: album art, one file per album.
 //!
-//! With OneDrive, the two `.jsonl` files are also shared with the user's other devices
-//! (see `sync`). `study` and `listening` then hold every device's stretches.
+//! With OneDrive, the `.jsonl` files are also shared with the user's other devices
+//! (see `sync`). `study` and `listening` then hold every device's stretches. Both have the
+//! corrections applied.
 
+use crate::edit::{join, without, Corrected, Correction, Span};
 use crate::sync::{Folder, Others, Shared, SHARED};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,8 +28,11 @@ use std::path::{Path, PathBuf};
 pub type Ms = i64;
 
 /// Something that covers a stretch of time.
-pub trait Stretch {
-    fn span(&self) -> (Ms, Ms);
+pub trait Stretch: Clone {
+    fn span(&self) -> Span;
+
+    /// The same, for only a part of its time.
+    fn part(&self, span: Span) -> Self;
 
     /// Whether the time makes sense: from 1970 until 2100, ending after it starts.
     /// Statistics go through every day of a stretch, which a damaged one could make
@@ -38,14 +44,22 @@ pub trait Stretch {
 }
 
 impl Stretch for Study {
-    fn span(&self) -> (Ms, Ms) {
+    fn span(&self) -> Span {
         (self.start, self.end)
+    }
+
+    fn part(&self, (start, end): Span) -> Self {
+        Self { start, end, ..*self }
     }
 }
 
 impl Stretch for Listen {
-    fn span(&self) -> (Ms, Ms) {
+    fn span(&self) -> Span {
         (self.start, self.end)
+    }
+
+    fn part(&self, (start, end): Span) -> Self {
+        Self { start, end, ..self.clone() }
     }
 }
 
@@ -155,8 +169,10 @@ pub struct Store {
     /// This device's stretches, as in its own files.
     own_study: Log<Study>,
     own_listening: Log<Listen>,
+    own_corrections: Log<Correction>,
     others: Others,
-    /// Every device's stretches, each once, oldest first.
+    corrected: Corrected,
+    /// Every device's stretches, each once, corrected, oldest first.
     pub study: Vec<Study>,
     pub listening: Vec<Listen>,
     pub settings: Settings,
@@ -181,6 +197,8 @@ impl Store {
         let mut store = Self {
             own_study: Log::open(dir.join(SHARED[0])),
             own_listening: Log::open(dir.join(SHARED[1])),
+            own_corrections: Log::open(dir.join(SHARED[2])),
+            corrected: Corrected::default(),
             others: Others::default(),
             study: Vec::new(),
             listening: Vec::new(),
@@ -217,17 +235,35 @@ impl Store {
                 // Keep it where the next start finds it, until it can be saved.
                 self.write_running(study.start, study.end);
             }
-            add_once(&mut self.study, study, |s| s.start);
+            for part in self.counted(&study) {
+                add_once(&mut self.study, part, |s| s.start);
+            }
             self.mirror(&SHARED[..1]);
         }
     }
 
     pub fn add_listen(&mut self, listen: Listen) {
         if listen.is_sound() && listen.end - listen.start >= 1000 {
-            self.own_listening.push(listen.clone());
-            add_once(&mut self.listening, listen, |l| l.start);
-            self.mirror(&SHARED[1..]);
+            for part in self.counted(&listen) {
+                add_once(&mut self.listening, part, |l| l.start);
+            }
+            self.own_listening.push(listen);
+            self.mirror(&SHARED[1..2]);
         }
+    }
+
+    /// Makes changes by hand: each time counts as studied, or does not.
+    pub fn correct(&mut self, changes: &[(bool, Span)], now: Ms) {
+        // Later than every correction so far, even if a clock was ahead.
+        let at = self.corrections().map(|c| c.at.saturating_add(1)).max().unwrap_or(now).max(now);
+        for &(studied, (start, end)) in changes {
+            let correction = Correction { at, studied, start, end };
+            if correction.is_sound() {
+                self.own_corrections.push(correction);
+            }
+        }
+        self.mirror(&SHARED[2..]);
+        self.merge();
     }
 
     pub fn save_settings(&self) {
@@ -262,7 +298,7 @@ impl Store {
 
     /// Whether something could not be written, such as when the disk is full.
     pub fn unsaved(&self) -> bool {
-        self.own_study.unsaved > 0 || self.own_listening.unsaved > 0
+        self.own_study.unsaved > 0 || self.own_listening.unsaved > 0 || self.own_corrections.unsaved > 0
     }
 
     /// Tries again to write what could not be written. True when that worked.
@@ -272,6 +308,7 @@ impl Store {
         }
         self.own_study.save();
         self.own_listening.save();
+        self.own_corrections.save();
         self.mirror_again.set(false);
         self.mirror(&SHARED);
         !self.unsaved()
@@ -332,6 +369,7 @@ impl Store {
         let Some((folder, shared)) = folder else { return };
         self.own_study.adopt(shared.study);
         self.own_listening.adopt(shared.listening);
+        self.own_corrections.adopt(shared.corrections);
         self.folder = Some(folder);
         self.mirror(&SHARED);
         self.merge();
@@ -349,8 +387,25 @@ impl Store {
     }
 
     fn merge(&mut self) {
-        self.study = unique(self.own_study.items.iter().chain(&self.others.study).copied(), |s| s.start);
-        self.listening = unique(self.own_listening.items.iter().chain(&self.others.listening).cloned(), |l| l.start);
+        self.corrected = Corrected::new(self.corrections().copied().collect());
+        let recorded = unique(self.own_study.items.iter().chain(&self.others.study).copied(), |s| s.start);
+        self.study = recorded.iter().flat_map(|s| self.counted(s)).collect();
+        // Added time that was also recorded is there already.
+        let known = join(self.study.iter().map(Stretch::span).collect());
+        let added = self.corrected.added.iter().flat_map(|&span| without(span, &known));
+        self.study.extend(added.map(|(start, end)| Study { start, end, imported: false }));
+        self.study.sort_by_key(|s| s.start);
+        let heard = unique(self.own_listening.items.iter().chain(&self.others.listening).cloned(), |l| l.start);
+        self.listening = heard.iter().flat_map(|l| self.counted(l)).collect();
+    }
+
+    fn corrections(&self) -> impl Iterator<Item = &Correction> {
+        self.own_corrections.items.iter().chain(&self.others.corrections)
+    }
+
+    /// The parts of a recorded stretch that no correction took out.
+    fn counted<T: Stretch>(&self, stretch: &T) -> Vec<T> {
+        without(stretch.span(), &self.corrected.removed).into_iter().map(|span| stretch.part(span)).collect()
     }
 }
 
@@ -556,6 +611,29 @@ mod tests {
         assert_eq!(a.study, vec![study(0, 60_000)]);
         a.add_study(study(0, 60_000));
         assert_eq!(a.study, vec![study(0, 60_000)], "adding a known stretch keeps it once");
+    }
+
+    #[test]
+    fn a_correction_reaches_the_device_that_recorded_the_session() {
+        let root = test_dir();
+        let mut laptop = device(&root, "LAPTOP");
+        let mut desktop = device(&root, "DESKTOP");
+        laptop.add_study(study(0, 60_000));
+        laptop.add_listen(song(10_000, "One"));
+        refresh(&mut desktop);
+        desktop.correct(&[(false, (12_000, 60_000)), (true, (70_000, 80_000))], 100_000);
+        refresh(&mut laptop);
+        let corrected = vec![study(0, 12_000), study(70_000, 80_000)];
+        assert_eq!((&laptop.study, &desktop.study), (&corrected, &corrected));
+        assert_eq!((laptop.listening[0].start, laptop.listening[0].end), (10_000, 12_000), "the music goes with it");
+        // It lasts, and a correction made later wins even when this clock is behind.
+        let mut laptop = synced(&root, "LAPTOP", laptop.dir.clone());
+        refresh(&mut laptop);
+        assert_eq!(laptop.study, corrected);
+        laptop.correct(&[(true, (12_000, 60_000))], 90_000);
+        refresh(&mut desktop);
+        assert_eq!(desktop.listening, vec![song(10_000, "One")]);
+        assert_eq!(join(desktop.study.iter().map(Stretch::span).collect()), vec![(0, 60_000), (70_000, 80_000)]);
     }
 
     #[test]
