@@ -606,6 +606,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             return LRESULT(0);
         }
+        WM_TIMECHANGE => {
+            crate::stats::time_zone_changed();
+            shell.request_frame();
+        }
         WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => {
             if let Some(app) = shell.app.try_borrow_mut().ok().as_mut().and_then(|app| app.as_mut()) {
                 app.suspend();

@@ -27,11 +27,18 @@ pub fn study_day(ms: Ms) -> NaiveDate {
     day
 }
 
+thread_local! {
+    static STARTS: std::cell::RefCell<HashMap<NaiveDate, Ms>> = Default::default();
+}
+
+/// The time zone may have changed, so days may begin at another time. Runs on the UI
+/// thread, which works out all days.
+pub fn time_zone_changed() {
+    STARTS.with_borrow_mut(HashMap::clear);
+}
+
 /// When `day` begins (04:00 local), in ms.
 pub fn day_start(day: NaiveDate) -> Ms {
-    thread_local! {
-        static STARTS: std::cell::RefCell<HashMap<NaiveDate, Ms>> = Default::default();
-    }
     STARTS.with_borrow_mut(|starts| {
         *starts.entry(day).or_insert_with(|| {
             let naive = day.and_hms_opt(DAY_STARTS_AT, 0, 0).unwrap_or_default();
