@@ -143,6 +143,13 @@ pub fn top(listening: &[Listen], open: Option<&Listen>, from: NaiveDate, to: Nai
     }
 }
 
+/// The days of `from..to` an average counts: from the first day ever studied, up to and
+/// including today.
+pub fn counted_days(from: NaiveDate, to: NaiveDate, first: NaiveDate, today: NaiveDate) -> (NaiveDate, NaiveDate) {
+    let from = from.max(first.min(today));
+    (from, to.min(today + Duration::days(1)).max(from + Duration::days(1)))
+}
+
 /// The average study time per week over the days `from..to`.
 pub fn per_week(days: &BTreeMap<NaiveDate, Ms>, from: NaiveDate, to: NaiveDate) -> Ms {
     let n = (to - from).num_days();
@@ -291,6 +298,17 @@ mod tests {
         assert_eq!(studied(&study, open, d(17), d(18)), days[&d(17)]);
         assert_eq!(studied(&study, open, d(16), d(19)), days.range(d(16)..d(19)).map(|(_, ms)| ms).sum::<Ms>());
         assert_eq!(studied(&study, None, d(20), d(21)), 0);
+    }
+
+    #[test]
+    fn averages_count_from_the_first_study_day_to_today() {
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let january = d(1, 1);
+        let next_year = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        assert_eq!(counted_days(january, next_year, d(11, 17), d(12, 25)), (d(11, 17), d(12, 26)));
+        assert_eq!(counted_days(d(12, 1), next_year, d(11, 17), d(12, 25)), (d(12, 1), d(12, 26)));
+        assert_eq!(counted_days(d(11, 1), d(12, 1), d(10, 5), d(12, 25)), (d(11, 1), d(12, 1)), "a whole month in the past");
+        assert_eq!(counted_days(d(12, 25), d(12, 26), d(12, 25), d(12, 25)), (d(12, 25), d(12, 26)));
     }
 
     #[test]

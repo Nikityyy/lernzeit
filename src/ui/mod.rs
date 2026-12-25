@@ -484,7 +484,7 @@ impl App {
     fn stats_page(&mut self, ui: &mut Ui, area: Rect, now: Ms) {
         let range = self.range;
         let today = stats::study_day(now);
-        let (days, from, to, hours, top) = {
+        let (days, first, from, to, hours, top) = {
             let core = self.core.lock().unwrap();
             let open = core.running_since().map(|since| (since, now));
             let days = stats::per_day(&core.store.study, open);
@@ -492,7 +492,7 @@ impl App {
             let (from, to) = bounds(range, today, first);
             let hours = stats::per_hour(&core.store.study, open, from, to);
             let top = stats::top(&core.store.listening, core.listening_now(now).as_ref(), from, to, 5);
-            (days, from, to, hours, top)
+            (days, first, from, to, hours, top)
         };
 
         let mut col = Column::new(area.left(), area.top(), area.width(), SPACING);
@@ -504,7 +504,8 @@ impl App {
         ui.scroll(id("stats"), scroll, |ui, top_y| {
             let mut col = Column::new(scroll.left(), top_y, scroll.width(), SPACING);
             let total: Ms = days.range(from..to).map(|(_, ms)| ms).sum();
-            let elapsed = ((today.min(to - Duration::days(1)) - from).num_days() + 1).max(1);
+            let counted = stats::counted_days(from, to, first, today);
+            let elapsed = (counted.1 - counted.0).num_days();
             theme::card(ui, &mut col, |ui, inner| {
                 let title = match range {
                     Range::Week => "Diese Woche",
@@ -524,7 +525,7 @@ impl App {
                         .range(from - Duration::weeks(52)..from)
                         .next()
                         .map(|(&first, _)| stats::per_week(&days, stats::monday(first), from)),
-                    Range::Month | Range::Year | Range::All => Some(stats::per_week(&days, from, from + Duration::days(elapsed))),
+                    Range::Month | Range::Year | Range::All => Some(stats::per_week(&days, counted.0, counted.1)),
                 };
                 if let Some(weekly) = weekly {
                     label(ui, inner, &format!("Ø {} pro Woche", hours_minutes(weekly)), regular(13.0), color::SECONDARY);
