@@ -194,7 +194,7 @@ fn feed() -> String {
 }
 
 /// The folder Lernzeit is installed in, if this exe is the installed one.
-fn installed_dir() -> Option<PathBuf> {
+pub fn installed_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.to_path_buf();
     let installed = registry_string(UNINSTALL, w!("InstallLocation"))?;

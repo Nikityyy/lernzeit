@@ -1,6 +1,7 @@
 //! The "Mit Windows starten" setting: a value under HKCU\...\Run that starts Lernzeit
 //! hidden in the tray.
 
+use crate::update::{installed_dir, registry_string};
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_ANY,
@@ -27,10 +28,13 @@ pub fn set(on: bool) {
     }
 }
 
-/// Keeps the startup entry pointing at this exe if it was moved. A test run with its own
-/// `LERNZEIT_HOME` leaves the real entry alone.
+/// Keeps the startup entry pointing at the installed copy, or at this one if the exe it
+/// names is gone because it was moved. Running another copy once leaves it alone, as
+/// does a test run with its own `LERNZEIT_HOME`.
 pub fn refresh() {
-    if enabled() && std::env::var_os("LERNZEIT_HOME").is_none() {
+    let Some(command) = registry_string(RUN, w!("Lernzeit")) else { return };
+    let gone = command.split('"').nth(1).is_none_or(|exe| !std::path::Path::new(exe).exists());
+    if (gone || installed_dir().is_some()) && std::env::var_os("LERNZEIT_HOME").is_none() {
         set(true);
     }
 }
