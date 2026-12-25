@@ -362,7 +362,7 @@ pub fn hand_over(staged: &Staged, handover: &Handover, data_dir: &Path) -> Resul
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let old = exe.with_file_name("Lernzeit.old.exe");
     let state = data_dir.join("handover.json");
-    std::fs::write(&state, serde_json::to_vec(handover).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec(handover).map_err(|e| e.to_string())?;
 
     let _ = std::fs::remove_file(&old);
     std::fs::rename(&exe, &old).map_err(|e| format!("rename running exe: {e}"))?;
@@ -380,7 +380,14 @@ pub fn hand_over(staged: &Staged, handover: &Handover, data_dir: &Path) -> Resul
         let _ = std::fs::remove_file(&state);
     };
 
-    let ready = unsafe { CreateEventW(None, true, false, &ready_event()) }.map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::write(&state, json) {
+        undo(None);
+        return Err(format!("write state: {e}"));
+    }
+    let ready = unsafe { CreateEventW(None, true, false, &ready_event()) }.map_err(|e| {
+        undo(None);
+        e.to_string()
+    })?;
     let mut command = std::process::Command::new(&exe);
     command.arg("--handover").arg(&state);
     if handover.window.is_none() {
