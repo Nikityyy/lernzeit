@@ -24,6 +24,31 @@ use std::path::{Path, PathBuf};
 /// Milliseconds since the Unix epoch.
 pub type Ms = i64;
 
+/// Something that covers a stretch of time.
+pub trait Stretch {
+    fn span(&self) -> (Ms, Ms);
+
+    /// Whether the time makes sense: from 1970 until 2100, ending after it starts.
+    /// Statistics go through every day of a stretch, which a damaged one could make
+    /// millions.
+    fn is_sound(&self) -> bool {
+        let (start, end) = self.span();
+        0 <= start && start < end && end < 4_102_444_800_000
+    }
+}
+
+impl Stretch for Study {
+    fn span(&self) -> (Ms, Ms) {
+        (self.start, self.end)
+    }
+}
+
+impl Stretch for Listen {
+    fn span(&self) -> (Ms, Ms) {
+        (self.start, self.end)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Study {
     pub start: Ms,
@@ -186,7 +211,7 @@ impl Store {
     }
 
     pub fn add_study(&mut self, study: Study) {
-        if study.end - study.start >= 1000 {
+        if study.is_sound() && study.end - study.start >= 1000 {
             self.own_study.push(study);
             if self.own_study.unsaved > 0 {
                 // Keep it where the next start finds it, until it can be saved.
@@ -198,7 +223,7 @@ impl Store {
     }
 
     pub fn add_listen(&mut self, listen: Listen) {
-        if listen.end - listen.start >= 1000 {
+        if listen.is_sound() && listen.end - listen.start >= 1000 {
             self.own_listening.push(listen.clone());
             add_once(&mut self.listening, listen, |l| l.start);
             self.mirror(&SHARED[1..]);
@@ -337,7 +362,7 @@ struct Log<T> {
     unsaved: usize,
 }
 
-impl<T: Clone + Eq + Hash + Serialize + for<'de> Deserialize<'de>> Log<T> {
+impl<T: Stretch + Clone + Eq + Hash + Serialize + for<'de> Deserialize<'de>> Log<T> {
     fn open(path: PathBuf) -> Self {
         Self { items: read_lines(&path), path, unsaved: 0 }
     }
@@ -381,9 +406,9 @@ fn add_once<T: Eq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> Ms) {
 }
 
 /// The values in a file with one per line. A damaged line costs only itself.
-pub(crate) fn read_lines<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
+pub(crate) fn read_lines<T: Stretch + for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
     let bytes = fs::read(path).unwrap_or_default();
-    bytes.split(|&b| b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect()
+    bytes.split(|&b| b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).filter(T::is_sound).collect()
 }
 
 fn append<T: Serialize>(path: &Path, values: &[T]) -> io::Result<()> {
@@ -570,10 +595,10 @@ mod tests {
         let file = dir.join("study.jsonl");
         let mut bytes = fs::read(&file).unwrap();
         bytes[3] = 0xFF;
-        bytes.extend(b"{\"start\":900000,\"en");
+        bytes.extend(b"{\"start\":5,\"end\":9223372036854775807}\n{\"start\":900000,\"en");
         fs::write(&file, bytes).unwrap();
         let mut store = Store::open_at(dir.clone());
-        assert_eq!(store.study.len(), 2, "the first line is damaged, the last one cut off");
+        assert_eq!(store.study.len(), 2, "the first line is damaged, one ends in the far future, the last is cut off");
         store.add_study(study(1_000_000, 1_060_000));
         assert_eq!(Store::open_at(dir).study.len(), 3, "what comes after the cut line is kept");
     }
