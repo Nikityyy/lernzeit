@@ -13,6 +13,7 @@
 
 use crate::sync::{Folder, Others, Plan, SHARED};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::hash::Hash;
@@ -88,6 +89,23 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Reads each setting on its own, so one that this version does not know, or that is
+    /// damaged, leaves the others as they are.
+    fn read(json: &[u8]) -> Self {
+        let mut settings = Self::default();
+        let Ok(saved) = serde_json::from_slice::<serde_json::Map<String, Value>>(json) else { return settings };
+        for (key, value) in saved {
+            let Ok(Value::Object(mut all)) = serde_json::to_value(&settings) else { break };
+            all.insert(key, value);
+            if let Ok(read) = serde_json::from_value(Value::Object(all)) {
+                settings = read;
+            }
+        }
+        settings
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Running {
     start: Ms,
@@ -140,10 +158,7 @@ impl Store {
             others: Others::default(),
             study: Vec::new(),
             listening: Vec::new(),
-            settings: fs::read(dir.join("settings.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default(),
+            settings: fs::read(dir.join("settings.json")).map(|b| Settings::read(&b)).unwrap_or_default(),
             dir,
             plan,
             folder: None,
@@ -557,6 +572,12 @@ mod tests {
         fs::remove_file(&blocked).unwrap();
         assert!(store.save_again() && !store.unsaved());
         assert_eq!(Store::open_at(dir).study, vec![study(0, 60_000)]);
+    }
+
+    #[test]
+    fn one_unknown_setting_leaves_the_others() {
+        let read = Settings::read(br#"{"space":"some-future-mode","sync-off":true,"shift-space":"timer-only","other":1}"#);
+        assert_eq!((read.space, read.shift_space, read.sync_off), (SpaceMode::Both, SpaceMode::TimerOnly, true));
     }
 
     #[test]
