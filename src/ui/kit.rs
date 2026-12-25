@@ -35,6 +35,13 @@ impl Input {
         self.pressed || self.released || self.wheel != 0.0 || self.space
     }
 
+    /// The input without what happened once.
+    pub fn settled(&self) -> Self {
+        let mut settled = self.clone();
+        settled.next_frame();
+        settled
+    }
+
     /// Forgets what happened once, keeping what is still true.
     pub fn next_frame(&mut self) {
         self.pressed = false;

@@ -334,11 +334,15 @@ impl Shell {
             // Text is measured for this display before the layout runs.
             if gfx.begin(width, height, ppp) {
                 let mut state = self.state.borrow_mut();
+                let settled;
                 let (shapes, hand, repaint) = {
                     let mut ui = Ui::new(&gfx, &input, &mut state, screen);
                     app.ui(&mut ui, screen);
                     if ui.discard {
-                        // The layout measured itself: lay it out again with the new sizes.
+                        // The layout measured itself: lay it out again with the new sizes,
+                        // without handling the same click or key twice.
+                        settled = input.settled();
+                        ui.input = &settled;
                         ui.shapes.clear();
                         ui.discard = false;
                         ui.hand_cursor = false;
