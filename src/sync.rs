@@ -7,11 +7,13 @@
 //! Windows installation it belongs to, so a renamed PC keeps its folder and two PCs with
 //! the same name get `NAME` and `NAME-2`.
 
-use crate::store::{read_lines, write_atomic, Listen, Study};
+use crate::core::Core;
+use crate::store::{read_lines, write_atomic, Listen, Study, SyncState};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -202,11 +204,18 @@ impl Folder {
         None
     }
 
-    /// Replaces this device's shared copy of `name` with the local file.
-    pub fn mirror(&self, local_dir: &Path, name: &str) {
-        if let Ok(bytes) = fs::read(local_dir.join(name)) {
-            let _ = write_atomic(&self.own.join(name), &bytes);
+    /// Replaces this device's shared copy of `name` with the local file. False when it
+    /// could not be written.
+    pub fn mirror(&self, local_dir: &Path, name: &str) -> bool {
+        match fs::read(local_dir.join(name)) {
+            Ok(bytes) => write_atomic(&self.own.join(name), &bytes).is_ok(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         }
+    }
+
+    /// What this device shared so far.
+    pub fn read_own(&self) -> Shared {
+        Shared::read(&self.own)
     }
 
     /// The other devices' folders.
@@ -230,11 +239,24 @@ impl Folder {
     pub fn read_others(&self) -> Others {
         let mut others = Others::default();
         for dir in self.others() {
+            let shared = Shared::read(&dir);
             others.devices += 1;
-            others.study.extend(read_lines::<Study>(&dir.join(SHARED[0])));
-            others.listening.extend(read_lines::<Listen>(&dir.join(SHARED[1])));
+            others.study.extend(shared.study);
+            others.listening.extend(shared.listening);
         }
         others
+    }
+}
+
+/// The history one device shared.
+pub struct Shared {
+    pub study: Vec<Study>,
+    pub listening: Vec<Listen>,
+}
+
+impl Shared {
+    fn read(dir: &Path) -> Self {
+        Self { study: read_lines(&dir.join(SHARED[0])), listening: read_lines(&dir.join(SHARED[1])) }
     }
 }
 
@@ -245,18 +267,32 @@ pub struct Others {
     pub devices: usize,
 }
 
-/// Re-reads the other devices whenever their files change, checking once a minute and
-/// whenever `wake` receives. Runs until `wake`'s sender is dropped. Reading happens off
-/// the UI thread, because a file OneDrive keeps only online is downloaded on first read.
-pub fn watch(wake: Receiver<()>, folder: impl Fn() -> Option<Folder>, apply: impl Fn(Others)) {
+/// Finds this device's shared folder, then re-reads the other devices whenever their
+/// files change, checking once a minute and whenever `wake` receives. Runs until `wake`'s
+/// sender is dropped. All reading happens here, off the UI thread and without the lock,
+/// because a file OneDrive keeps only online is downloaded on first read.
+pub fn watch(wake: Receiver<()>, core: Arc<Mutex<Core>>, changed: impl Fn()) {
     let mut seen = None;
     loop {
-        match folder() {
+        let (state, mut folder) = {
+            let store = &core.lock().unwrap().store;
+            (store.sync_state(), store.sync_folder())
+        };
+        if matches!(state, SyncState::Searching | SyncState::Unavailable) {
+            let found = Plan::detect().as_ref().and_then(Folder::claim).map(|folder| (folder.clone(), folder.read_own()));
+            let store = &mut core.lock().unwrap().store;
+            store.connect(found);
+            folder = store.sync_folder();
+            changed();
+        }
+        match folder {
             Some(folder) => {
                 let signature = (folder.own.clone(), folder.signature());
                 if seen.as_ref() != Some(&signature) {
-                    apply(folder.read_others());
+                    let others = folder.read_others();
+                    core.lock().unwrap().store.set_others(others);
                     seen = Some(signature);
+                    changed();
                 }
             }
             None => seen = None,

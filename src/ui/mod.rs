@@ -119,17 +119,8 @@ impl App {
             unsafe { let _ = CloseHandle(event); }
         });
         let (sync_wake, wake) = std::sync::mpsc::channel();
-        let (sync_core, apply_core, sync_waker) = (core.clone(), core.clone(), waker.clone());
-        std::thread::spawn(move || {
-            crate::sync::watch(
-                wake,
-                || sync_core.lock().unwrap().store.sync_folder(),
-                |others| {
-                    apply_core.lock().unwrap().store.set_others(others);
-                    sync_waker.repaint();
-                },
-            )
-        });
+        let (sync_core, sync_waker) = (core.clone(), waker.clone());
+        std::thread::spawn(move || crate::sync::watch(wake, sync_core, move || sync_waker.repaint()));
         let (update_core, update_waker) = (core.clone(), waker.clone());
         let updater = Updater::start(
             move || !update_core.lock().unwrap().store.settings.auto_update_off,
@@ -194,8 +185,8 @@ impl App {
     }
 
     /// Asks for a redraw when what the window shows next changes on its own.
-    fn schedule_redraw(&self, running: bool, unsaved: bool, today: Ms, music_expected_until: Option<Ms>, now: Ms) {
-        if running || unsaved {
+    fn schedule_redraw(&self, running: bool, unfinished: bool, today: Ms, music_expected_until: Option<Ms>, now: Ms) {
+        if running || unfinished {
             // The core saves the running stretch, or what it could not save before, and expects to be called this often.
             self.waker.tick_after(std::time::Duration::from_secs(30));
         }
@@ -238,7 +229,7 @@ impl App {
 impl crate::win::window::App for App {
     fn logic(&mut self) {
         let now = now();
-        let (run, today, unsaved, music_expected_until, show_taskbar_timer, offset) = {
+        let (run, today, unfinished, music_expected_until, show_taskbar_timer, offset) = {
             let mut core = self.core.lock().unwrap();
             core.tick(now);
             if let Some(offset) = self.taskbar_timer.moved_offset() {
@@ -246,11 +237,11 @@ impl crate::win::window::App for App {
                 core.store.save_settings();
             }
             let settings = &core.store.settings;
-            (core.run, core.today(now), core.store.unsaved(), core.music_expected_until(), !settings.hide_taskbar_timer, settings.taskbar_timer_offset)
+            (core.run, core.today(now), core.store.unfinished(), core.music_expected_until(), !settings.hide_taskbar_timer, settings.taskbar_timer_offset)
         };
         self.taskbar_timer.update(show_taskbar_timer, offset, run, today, now);
         let running = matches!(run, Run::Running { .. });
-        self.schedule_redraw(running, unsaved, today, music_expected_until, now);
+        self.schedule_redraw(running, unfinished, today, music_expected_until, now);
         let tooltip = if running { format!("Lernzeit · {}", clock(today)) } else { "Lernzeit".to_owned() };
         if tooltip != self.tooltip {
             self.tray.set_tooltip(&tooltip);
@@ -703,9 +694,10 @@ impl App {
         theme::section(ui, col, "SYNCHRONISIERUNG");
         let sync = core.store.sync_state();
         theme::list(ui, col, |ui, list| match sync {
-            SyncState::Unavailable => {
+            SyncState::Searching | SyncState::Unavailable => {
+                let text = if sync == SyncState::Searching { "OneDrive wird gesucht …" } else { "OneDrive nicht gefunden" };
                 let (rect, _) = theme::row(ui, list, "onedrive", 0, 1, false);
-                ui.text(rect.left_center(), Align::LEFT_CENTER, "OneDrive nicht gefunden", regular(15.0), color::SECONDARY);
+                ui.text(rect.left_center(), Align::LEFT_CENTER, text, regular(15.0), color::SECONDARY);
             }
             SyncState::Off | SyncState::On { .. } => {
                 let on = matches!(sync, SyncState::On { .. });

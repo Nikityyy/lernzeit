@@ -11,9 +11,10 @@
 //! With OneDrive, the two `.jsonl` files are also shared with the user's other devices
 //! (see `sync`). `study` and `listening` then hold every device's stretches.
 
-use crate::sync::{Folder, Others, Plan, SHARED};
+use crate::sync::{Folder, Others, Shared, SHARED};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::hash::Hash;
@@ -115,6 +116,8 @@ struct Running {
 /// What the sync switch in Settings shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncState {
+    /// Looking for OneDrive.
+    Searching,
     /// No OneDrive on this PC, or its folder cannot be written.
     Unavailable,
     Off,
@@ -132,8 +135,11 @@ pub struct Store {
     pub study: Vec<Study>,
     pub listening: Vec<Listen>,
     pub settings: Settings,
-    plan: Option<Plan>,
     folder: Option<Folder>,
+    /// Whether the sync thread has looked for OneDrive yet.
+    searched: bool,
+    /// A shared copy could not be written, as OneDrive may hold it for a moment.
+    mirror_again: Cell<bool>,
 }
 
 impl Store {
@@ -142,15 +148,10 @@ impl Store {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Lernzeit")))
             .unwrap_or_else(|| PathBuf::from("Lernzeit"));
-        Self::open_with(dir, Plan::detect())
+        Self::open_at(dir)
     }
 
-    #[cfg(test)]
     pub fn open_at(dir: PathBuf) -> Self {
-        Self::open_with(dir, None)
-    }
-
-    pub fn open_with(dir: PathBuf, plan: Option<Plan>) -> Self {
         let _ = fs::create_dir_all(dir.join("covers"));
         let mut store = Self {
             own_study: Log::open(dir.join(SHARED[0])),
@@ -160,13 +161,11 @@ impl Store {
             listening: Vec::new(),
             settings: fs::read(dir.join("settings.json")).map(|b| Settings::read(&b)).unwrap_or_default(),
             dir,
-            plan,
             folder: None,
+            searched: false,
+            mirror_again: Cell::new(false),
         };
         store.merge();
-        if !store.settings.sync_off {
-            store.start_sync();
-        }
         // A stretch that was running when Lernzeit stopped ends where it was last seen.
         if let Some(running) = fs::read(store.dir.join("running.json"))
             .ok()
@@ -194,7 +193,7 @@ impl Store {
                 self.write_running(study.start, study.end);
             }
             add_once(&mut self.study, study, |s| s.start);
-            self.mirror(SHARED[0]);
+            self.mirror(&SHARED[..1]);
         }
     }
 
@@ -202,7 +201,7 @@ impl Store {
         if listen.end - listen.start >= 1000 {
             self.own_listening.push(listen.clone());
             add_once(&mut self.listening, listen, |l| l.start);
-            self.mirror(SHARED[1]);
+            self.mirror(&SHARED[1..]);
         }
     }
 
@@ -231,6 +230,11 @@ impl Store {
         }
     }
 
+    /// Whether something waits to be written once more.
+    pub fn unfinished(&self) -> bool {
+        self.unsaved() || self.mirror_again.get()
+    }
+
     /// Whether something could not be written, such as when the disk is full.
     pub fn unsaved(&self) -> bool {
         self.own_study.unsaved > 0 || self.own_listening.unsaved > 0
@@ -238,37 +242,35 @@ impl Store {
 
     /// Tries again to write what could not be written. True when that worked.
     pub fn save_again(&mut self) -> bool {
-        if !self.unsaved() {
+        if !self.unfinished() {
             return false;
         }
         self.own_study.save();
         self.own_listening.save();
-        for name in SHARED {
-            self.mirror(name);
-        }
+        self.mirror_again.set(false);
+        self.mirror(&SHARED);
         !self.unsaved()
     }
 
     // ------------------------------------------------------------------ Sync
 
     pub fn sync_state(&self) -> SyncState {
-        match (&self.plan, &self.folder) {
-            (_, Some(_)) => SyncState::On { devices: 1 + self.others.devices },
-            (Some(_), None) if self.settings.sync_off => SyncState::Off,
-            _ => SyncState::Unavailable,
+        match &self.folder {
+            _ if self.settings.sync_off => SyncState::Off,
+            Some(_) => SyncState::On { devices: 1 + self.others.devices },
+            None if self.searched => SyncState::Unavailable,
+            None => SyncState::Searching,
         }
     }
 
+    /// Turns sync on or off. The sync thread connects once it is on.
     pub fn set_sync(&mut self, on: bool) {
         self.settings.sync_off = !on;
         self.save_settings();
-        if on {
-            self.start_sync();
-        } else {
-            self.folder = None;
-            self.others = Others::default();
-            self.merge();
-        }
+        self.folder = None;
+        self.searched = false;
+        self.others = Others::default();
+        self.merge();
     }
 
     /// This device's shared folder, while syncing.
@@ -293,24 +295,31 @@ impl Store {
         self.merge();
     }
 
-    /// Claims this device's shared folder, takes back anything in it that the local
-    /// files lack (after `%APPDATA%` was lost, say), then shares the local files.
-    fn start_sync(&mut self) {
-        let Some(folder) = self.plan.as_ref().and_then(Folder::claim) else { return };
-        let study: Vec<Study> = read_lines(&folder.own.join(SHARED[0]));
-        let listening: Vec<Listen> = read_lines(&folder.own.join(SHARED[1]));
-        self.own_study.adopt(study);
-        self.own_listening.adopt(listening);
-        for name in SHARED {
-            folder.mirror(&self.dir, name);
+    /// Starts syncing with this device's shared folder, or notes that there is none.
+    /// Takes back anything in it that the local files lack (after `%APPDATA%` was lost,
+    /// say), then shares the local files.
+    pub fn connect(&mut self, folder: Option<(Folder, Shared)>) {
+        // Sync may have been turned off while the folder was read.
+        if self.settings.sync_off {
+            return;
         }
+        self.searched = true;
+        let Some((folder, shared)) = folder else { return };
+        self.own_study.adopt(shared.study);
+        self.own_listening.adopt(shared.listening);
         self.folder = Some(folder);
+        self.mirror(&SHARED);
         self.merge();
     }
 
-    fn mirror(&self, name: &str) {
+    /// Copies the named files into this device's shared folder.
+    fn mirror(&self, names: &[&str]) {
         if let Some(folder) = &self.folder {
-            folder.mirror(&self.dir, name);
+            for name in names {
+                if !folder.mirror(&self.dir, name) {
+                    self.mirror_again.set(true);
+                }
+            }
         }
     }
 
@@ -424,6 +433,7 @@ pub fn test_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Plan;
 
     fn study(start: Ms, end: Ms) -> Study {
         Study { start, end, imported: false }
@@ -434,8 +444,19 @@ mod tests {
     }
 
     fn device(root: &Path, name: &str) -> Store {
+        synced(root, name, test_dir())
+    }
+
+    /// Opens the store in `dir` and connects it like the sync thread does.
+    fn synced(root: &Path, name: &str, dir: PathBuf) -> Store {
+        let mut store = Store::open_at(dir);
+        connect(&mut store, root, name);
+        store
+    }
+
+    fn connect(store: &mut Store, root: &Path, name: &str) {
         let plan = Plan { root: root.to_path_buf(), name: name.into(), id: name.to_lowercase() };
-        Store::open_with(test_dir(), Some(plan))
+        store.connect(Folder::claim(&plan).map(|folder| (folder.clone(), folder.read_own())));
     }
 
     /// What another device sees once it reads the shared folder again.
@@ -470,8 +491,7 @@ mod tests {
         let mut local = Store::open_at(dir.clone());
         local.add_study(study(0, 60_000));
         drop(local);
-        let plan = Plan { root: root.clone(), name: "PC".into(), id: "pc".into() };
-        let store = Store::open_with(dir, Some(plan));
+        let store = synced(&root, "PC", dir);
         assert_eq!(read_lines::<Study>(&root.join("PC").join("study.jsonl")), vec![study(0, 60_000)]);
         assert_eq!(store.study, vec![study(0, 60_000)]);
     }
@@ -496,8 +516,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         let dir = pc.dir.clone();
         drop(pc);
-        let plan = Plan { root: root.clone(), name: "PC".into(), id: "pc".into() };
-        Store::open_with(dir, Some(plan));
+        synced(&root, "PC", dir);
         assert_eq!(read_lines::<Study>(&root.join("PC").join("study.jsonl")), vec![study(0, 60_000)]);
     }
 
@@ -528,13 +547,17 @@ mod tests {
         assert!(a.study.is_empty(), "a read that finishes after switching off is dropped");
         assert_eq!(a.sync_state(), SyncState::Off);
         a.set_sync(true);
+        connect(&mut a, &root, "A");
         refresh(&mut a);
         assert_eq!(a.study, vec![study(0, 60_000)]);
     }
 
     #[test]
     fn without_onedrive_sync_is_unavailable() {
-        assert_eq!(Store::open_at(test_dir()).sync_state(), SyncState::Unavailable);
+        let mut store = Store::open_at(test_dir());
+        assert_eq!(store.sync_state(), SyncState::Searching);
+        store.connect(None);
+        assert_eq!(store.sync_state(), SyncState::Unavailable);
     }
 
     #[test]
