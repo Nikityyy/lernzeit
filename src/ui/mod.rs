@@ -192,6 +192,10 @@ impl App {
 
     /// Asks for a redraw when what the window shows next changes on its own.
     fn schedule_redraw(&self, running: bool, today: Ms, music_expected_until: Option<Ms>, now: Ms) {
+        if running {
+            // The core saves the running stretch and expects to be called this often.
+            self.waker.tick_after(std::time::Duration::from_secs(30));
+        }
         let wait = if running {
             // The timer page shows the seconds tick by, the others only minutes.
             let step = if self.page == Page::Timer { 1000 } else { 60_000 };
@@ -285,6 +289,11 @@ impl crate::win::window::App for App {
     /// Closing the window keeps Lernzeit running in the tray; the tray menu quits.
     fn close_requested(&mut self) -> bool {
         self.quitting.load(Ordering::Relaxed)
+    }
+
+    fn suspend(&mut self) {
+        self.core.lock().unwrap().sleep(now());
+        self.waker.repaint();
     }
 
     fn exit(&mut self) {
@@ -390,6 +399,7 @@ impl App {
             Run::Running { .. } => "Läuft",
             Run::Paused { by: PausedBy::You } => "Pausiert",
             Run::Paused { by: PausedBy::Spotify } => "Pausiert · Musik aus",
+            Run::Paused { by: PausedBy::Sleep } => "Pausiert · PC hat geschlafen",
         };
         label_centered(ui, &mut timer, status, regular(15.0), color::SECONDARY);
         let is_running = matches!(run, Run::Running { .. });

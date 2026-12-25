@@ -6,6 +6,7 @@
 //!   again from the new day's time.
 //! - If enabled, when Spotify stops while the timer runs, the timer pauses at the moment the music
 //!   stopped. When Spotify plays again, the timer resumes, but only if Spotify paused it.
+//! - While the PC sleeps, nothing counts: the timer pauses where the PC fell asleep.
 //! - Music heard while the timer runs goes into the listening stats.
 
 use crate::store::{Kind, Listen, Ms, SpaceMode, Store, Study};
@@ -22,7 +23,12 @@ pub enum Run {
 pub enum PausedBy {
     You,
     Spotify,
+    Sleep,
 }
+
+/// While the timer runs, the app checks in at least every 30 seconds. A silence longer
+/// than this means the PC slept, whether or not Windows said so.
+const ASLEEP_AFTER: Ms = 120_000;
 
 /// What Spotify is playing, as Windows reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +94,8 @@ pub struct Core {
     expect: Option<(bool, Ms)>,
     listening: Option<(Track, Ms)>,
     last_mark: Ms,
+    /// When the app last checked in, to notice that the PC slept.
+    last_seen: Ms,
 }
 
 impl Core {
@@ -101,6 +109,7 @@ impl Core {
             expect: None,
             listening: None,
             last_mark: 0,
+            last_seen: 0,
         }
     }
 
@@ -115,6 +124,7 @@ impl Core {
     /// the new version continues it; the song playing now is saved up to `now`, and the
     /// new version starts a new piece of it.
     pub fn hand_over(&mut self, now: Ms) -> Snapshot {
+        self.check_in(now);
         // With the timer counted as stopped for a moment, the open song closes.
         let run = std::mem::replace(&mut self.run, Run::Stopped);
         self.sync_listening(now);
@@ -125,6 +135,7 @@ impl Core {
 
     /// Undoes `hand_over` when the new version did not start.
     pub fn keep_running(&mut self, now: Ms) {
+        self.last_seen = now;
         if let Some(since) = self.running_since() {
             self.store.mark_running(since, now);
         }
@@ -134,6 +145,7 @@ impl Core {
     /// Continues where the previous version left off.
     pub fn take_over(&mut self, snapshot: Snapshot, now: Ms) {
         self.run = snapshot.run;
+        self.last_seen = now;
         if let Some(since) = self.running_since() {
             self.last_mark = now;
             self.store.mark_running(since, now);
@@ -175,6 +187,7 @@ impl Core {
     /// The space bar, with or without Shift, pausing or resuming what `mode` says.
     /// Music only still starts the timer when it has not run yet.
     pub fn toggle_as(&mut self, mode: SpaceMode, now: Ms) -> Option<Command> {
+        self.check_in(now);
         if mode == SpaceMode::MusicOnly && self.run != Run::Stopped {
             return self.toggle_music(now);
         }
@@ -226,6 +239,7 @@ impl Core {
     /// Spotify started or stopped playing at `at`. A stop is reported only once it has
     /// lasted a moment, so `at` may lie a little in the past.
     pub fn spotify_playing(&mut self, playing: bool, at: Ms) {
+        self.check_in(at);
         self.playing = playing;
         // Reports while our request is on its way are its doing, even one that went the
         // other way first, as when space is pressed twice quickly. The state we asked for
@@ -261,12 +275,14 @@ impl Core {
     }
 
     pub fn spotify_track(&mut self, track: Option<Track>, at: Ms) {
+        self.check_in(at);
         self.track = track;
         self.sync_listening(at);
     }
 
     /// Saves the running stretch every 30 seconds, so a crash loses at most that.
     pub fn tick(&mut self, now: Ms) {
+        self.check_in(now);
         if let Some(since) = self.running_since() {
             if now - self.last_mark >= 30_000 {
                 self.last_mark = now;
@@ -275,8 +291,26 @@ impl Core {
         }
     }
 
+    /// The PC goes to sleep: the timer pauses until you start it again.
+    pub fn sleep(&mut self, now: Ms) {
+        self.check_in(now);
+        if self.running_since().is_some() {
+            self.pause(now, PausedBy::Sleep);
+        }
+    }
+
+    /// Runs before anything that uses the time, as any of it may be the first to run
+    /// after the PC slept. The time since the app was last seen then does not count.
+    fn check_in(&mut self, now: Ms) {
+        if self.running_since().is_some() && now - self.last_seen > ASLEEP_AFTER {
+            self.pause(self.last_seen, PausedBy::Sleep);
+        }
+        self.last_seen = now;
+    }
+
     /// Closes the open stretches, for quitting.
     pub fn shutdown(&mut self, now: Ms) {
+        self.check_in(now);
         if let Run::Running { since } = self.run {
             self.close_study(since, now);
             self.run = Run::Paused { by: PausedBy::You };
@@ -295,6 +329,7 @@ impl Core {
 
     fn resume(&mut self, at: Ms) {
         self.run = Run::Running { since: at };
+        self.last_seen = at;
         self.last_mark = at;
         self.store.mark_running(at, at);
         self.sync_listening(at);
@@ -372,6 +407,42 @@ mod tests {
         assert_eq!(fresh.run, Run::Stopped, "nothing studied today");
         fresh.store.set_others_for_test(vec![Study { start: day, end: day + 300_000, imported: false }]);
         assert_eq!(fresh.today(now), 300_000, "time from the other device shows once it arrives");
+    }
+
+    #[test]
+    fn time_asleep_does_not_count() {
+        const HOURS: Ms = 8 * 3_600_000;
+        let running = || {
+            let mut c = core();
+            c.set_spotify_pauses_timer(true);
+            c.spotify_track(song("Lullaby"), 0);
+            c.spotify_playing(true, 0);
+            c.toggle(0);
+            c.tick(60_000);
+            c
+        };
+        // Whatever comes first after waking up notices it.
+        let wakes: [fn(&mut Core); 4] = [
+            |c| c.tick(HOURS),
+            |c| c.spotify_playing(false, HOURS),
+            |c| c.spotify_track(None, HOURS),
+            |c| c.shutdown(HOURS),
+        ];
+        for wake in wakes {
+            let mut c = running();
+            wake(&mut c);
+            assert_eq!(c.run, Run::Paused { by: PausedBy::Sleep });
+            assert_eq!(c.store.study, vec![Study { start: 0, end: 60_000, imported: false }]);
+            assert_eq!(c.store.listening[0].end, 60_000);
+        }
+        // When Windows announces the sleep, the timer stops at that very moment, and the
+        // music starting again does not start it.
+        let mut c = running();
+        c.sleep(75_000);
+        c.spotify_playing(false, HOURS);
+        c.spotify_playing(true, HOURS + 1000);
+        assert_eq!(c.run, Run::Paused { by: PausedBy::Sleep });
+        assert_eq!(c.store.study[0].end, 75_000);
     }
 
     #[test]

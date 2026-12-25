@@ -27,6 +27,8 @@ pub trait App {
     fn ui(&mut self, ui: &mut Ui, screen: Rect);
     /// The user closed the window. Returns whether to quit; otherwise it hides.
     fn close_requested(&mut self) -> bool;
+    /// The PC is going to sleep.
+    fn suspend(&mut self);
     /// Runs once before the process quits, including at Windows shutdown.
     fn exit(&mut self);
 }
@@ -599,6 +601,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 let _ = ShowWindow(window, SW_HIDE);
             }
             return LRESULT(0);
+        }
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => {
+            if let Some(app) = shell.app.try_borrow_mut().ok().as_mut().and_then(|app| app.as_mut()) {
+                app.suspend();
+            }
         }
         // Windows is shutting down: this is the last chance to save the session.
         WM_ENDSESSION if wparam.0 != 0 => shell.exit(),
