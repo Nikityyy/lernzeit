@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub struct TaskbarTimer {
@@ -182,7 +182,9 @@ impl Drag {
         let Some((x, offset)) = self.start.get() else { return };
         // The taskbar owns the foreground while dragging, so this child cannot
         // capture the pointer after it leaves the text.
-        if GetAsyncKeyState(VK_LBUTTON.0.into()) >= 0 {
+        // It reports the physical button, which is the right one for left-handed mice.
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        if GetAsyncKeyState(button.0.into()) >= 0 {
             let _ = KillTimer(Some(window), DRAG_TIMER);
             self.start.set(None);
             self.changed.set(offset != self.offset.get());
