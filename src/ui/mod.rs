@@ -191,9 +191,9 @@ impl App {
     }
 
     /// Asks for a redraw when what the window shows next changes on its own.
-    fn schedule_redraw(&self, running: bool, today: Ms, music_expected_until: Option<Ms>, now: Ms) {
-        if running {
-            // The core saves the running stretch and expects to be called this often.
+    fn schedule_redraw(&self, running: bool, unsaved: bool, today: Ms, music_expected_until: Option<Ms>, now: Ms) {
+        if running || unsaved {
+            // The core saves the running stretch, or what it could not save before, and expects to be called this often.
             self.waker.tick_after(std::time::Duration::from_secs(30));
         }
         let wait = if running {
@@ -235,7 +235,7 @@ impl App {
 impl crate::win::window::App for App {
     fn logic(&mut self) {
         let now = now();
-        let (run, today, music_expected_until, show_taskbar_timer, offset) = {
+        let (run, today, unsaved, music_expected_until, show_taskbar_timer, offset) = {
             let mut core = self.core.lock().unwrap();
             core.tick(now);
             if let Some(offset) = self.taskbar_timer.moved_offset() {
@@ -243,11 +243,11 @@ impl crate::win::window::App for App {
                 core.store.save_settings();
             }
             let settings = &core.store.settings;
-            (core.run, core.today(now), core.music_expected_until(), !settings.hide_taskbar_timer, settings.taskbar_timer_offset)
+            (core.run, core.today(now), core.store.unsaved(), core.music_expected_until(), !settings.hide_taskbar_timer, settings.taskbar_timer_offset)
         };
         self.taskbar_timer.update(show_taskbar_timer, offset, run, today, now);
         let running = matches!(run, Run::Running { .. });
-        self.schedule_redraw(running, today, music_expected_until, now);
+        self.schedule_redraw(running, unsaved, today, music_expected_until, now);
         let tooltip = if running { format!("Lernzeit · {}", clock(today)) } else { "Lernzeit".to_owned() };
         if tooltip != self.tooltip {
             self.tray.set_tooltip(&tooltip);
@@ -384,6 +384,7 @@ impl App {
         let spotify = core.spotify_found;
         let playing = core.music_playing(now);
         let track = core.track.clone();
+        let unsaved = core.store.unsaved();
         drop(core);
 
         // The cards sit at the bottom; the timer is centred in the space above them.
@@ -459,9 +460,15 @@ impl App {
             inner.next(height);
         });
         cards.space(10.0);
-        for (key, mode) in [("Leertaste", space), ("Umschalt + Leertaste", shift_space)] {
-            let hint = format!("{key} pausiert {}", space_mode_text(mode));
-            label_centered(ui, &mut cards, &hint, regular(12.0), color::SECONDARY);
+        if unsaved {
+            // In place of the hints, so nothing moves.
+            label_centered(ui, &mut cards, "Speichern nicht möglich. Ist die Festplatte voll?", regular(12.0), color::ACCENT);
+            label_centered(ui, &mut cards, "Lernzeit versucht es alle 30 Sekunden erneut.", regular(12.0), color::ACCENT);
+        } else {
+            for (key, mode) in [("Leertaste", space), ("Umschalt + Leertaste", shift_space)] {
+                let hint = format!("{key} pausiert {}", space_mode_text(mode));
+                label_centered(ui, &mut cards, &hint, regular(12.0), color::SECONDARY);
+            }
         }
         let bottom_height = cards.bottom - bottom.top();
 

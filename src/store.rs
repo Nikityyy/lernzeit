@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::hash::Hash;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Milliseconds since the Unix epoch.
@@ -107,8 +107,8 @@ pub enum SyncState {
 pub struct Store {
     dir: PathBuf,
     /// This device's stretches, as in its own files.
-    own_study: Vec<Study>,
-    own_listening: Vec<Listen>,
+    own_study: Log<Study>,
+    own_listening: Log<Listen>,
     others: Others,
     /// Every device's stretches, each once, oldest first.
     pub study: Vec<Study>,
@@ -135,8 +135,8 @@ impl Store {
     pub fn open_with(dir: PathBuf, plan: Option<Plan>) -> Self {
         let _ = fs::create_dir_all(dir.join("covers"));
         let mut store = Self {
-            own_study: read_lines(&dir.join(SHARED[0])),
-            own_listening: read_lines(&dir.join(SHARED[1])),
+            own_study: Log::open(dir.join(SHARED[0])),
+            own_listening: Log::open(dir.join(SHARED[1])),
             others: Others::default(),
             study: Vec::new(),
             listening: Vec::new(),
@@ -173,8 +173,11 @@ impl Store {
 
     pub fn add_study(&mut self, study: Study) {
         if study.end - study.start >= 1000 {
-            append(&self.dir.join(SHARED[0]), &study);
             self.own_study.push(study);
+            if self.own_study.unsaved > 0 {
+                // Keep it where the next start finds it, until it can be saved.
+                self.write_running(study.start, study.end);
+            }
             add_once(&mut self.study, study, |s| s.start);
             self.mirror(SHARED[0]);
         }
@@ -182,7 +185,6 @@ impl Store {
 
     pub fn add_listen(&mut self, listen: Listen) {
         if listen.end - listen.start >= 1000 {
-            append(&self.dir.join(SHARED[1]), &listen);
             self.own_listening.push(listen.clone());
             add_once(&mut self.listening, listen, |l| l.start);
             self.mirror(SHARED[1]);
@@ -191,18 +193,45 @@ impl Store {
 
     pub fn save_settings(&self) {
         if let Ok(json) = serde_json::to_vec_pretty(&self.settings) {
-            let _ = fs::write(self.dir.join("settings.json"), json);
+            let _ = write_atomic(&self.dir.join("settings.json"), &json);
         }
     }
 
     pub fn mark_running(&self, start: Ms, seen: Ms) {
+        // The file still holds a stretch that could not be saved.
+        if self.own_study.unsaved == 0 {
+            self.write_running(start, seen);
+        }
+    }
+
+    fn write_running(&self, start: Ms, seen: Ms) {
         if let Ok(json) = serde_json::to_vec(&Running { start, seen }) {
-            let _ = fs::write(self.dir.join("running.json"), json);
+            let _ = write_atomic(&self.dir.join("running.json"), &json);
         }
     }
 
     pub fn clear_running(&self) {
-        let _ = fs::remove_file(self.dir.join("running.json"));
+        if self.own_study.unsaved == 0 {
+            let _ = fs::remove_file(self.dir.join("running.json"));
+        }
+    }
+
+    /// Whether something could not be written, such as when the disk is full.
+    pub fn unsaved(&self) -> bool {
+        self.own_study.unsaved > 0 || self.own_listening.unsaved > 0
+    }
+
+    /// Tries again to write what could not be written. True when that worked.
+    pub fn save_again(&mut self) -> bool {
+        if !self.unsaved() {
+            return false;
+        }
+        self.own_study.save();
+        self.own_listening.save();
+        for name in SHARED {
+            self.mirror(name);
+        }
+        !self.unsaved()
     }
 
     // ------------------------------------------------------------------ Sync
@@ -255,8 +284,8 @@ impl Store {
         let Some(folder) = self.plan.as_ref().and_then(Folder::claim) else { return };
         let study: Vec<Study> = read_lines(&folder.own.join(SHARED[0]));
         let listening: Vec<Listen> = read_lines(&folder.own.join(SHARED[1]));
-        adopt(&self.dir.join(SHARED[0]), &mut self.own_study, study);
-        adopt(&self.dir.join(SHARED[1]), &mut self.own_listening, listening);
+        self.own_study.adopt(study);
+        self.own_listening.adopt(listening);
         for name in SHARED {
             folder.mirror(&self.dir, name);
         }
@@ -271,17 +300,43 @@ impl Store {
     }
 
     fn merge(&mut self) {
-        self.study = unique(self.own_study.iter().chain(&self.others.study).copied(), |s| s.start);
-        self.listening = unique(self.own_listening.iter().chain(&self.others.listening).cloned(), |l| l.start);
+        self.study = unique(self.own_study.items.iter().chain(&self.others.study).copied(), |s| s.start);
+        self.listening = unique(self.own_listening.items.iter().chain(&self.others.listening).cloned(), |l| l.start);
     }
 }
 
-/// Appends the items of `shared` that `own` lacks, to the file and to `own`.
-fn adopt<T: Clone + Eq + Hash + Serialize>(path: &Path, own: &mut Vec<T>, shared: Vec<T>) {
-    let known: HashSet<T> = own.iter().cloned().collect();
-    for item in unique(shared.into_iter().filter(|item| !known.contains(item)), |_| 0) {
-        append(path, &item);
-        own.push(item);
+/// A file with one JSON value per line, and its values.
+struct Log<T> {
+    path: PathBuf,
+    items: Vec<T>,
+    /// How many of the last items are not in the file yet.
+    unsaved: usize,
+}
+
+impl<T: Clone + Eq + Hash + Serialize + for<'de> Deserialize<'de>> Log<T> {
+    fn open(path: PathBuf) -> Self {
+        Self { items: read_lines(&path), path, unsaved: 0 }
+    }
+
+    fn push(&mut self, item: T) {
+        self.items.push(item);
+        self.unsaved += 1;
+        self.save();
+    }
+
+    fn save(&mut self) {
+        if self.unsaved > 0 && append(&self.path, &self.items[self.items.len() - self.unsaved..]).is_ok() {
+            self.unsaved = 0;
+        }
+    }
+
+    /// Adds the items of `shared` that are missing here.
+    fn adopt(&mut self, shared: Vec<T>) {
+        let known: HashSet<T> = self.items.iter().cloned().collect();
+        let missing = unique(shared.into_iter().filter(|item| !known.contains(item)), |_| 0);
+        self.unsaved += missing.len();
+        self.items.extend(missing);
+        self.save();
     }
 }
 
@@ -301,21 +356,42 @@ fn add_once<T: Eq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> Ms) {
     }
 }
 
+/// The values in a file with one per line. A damaged line costs only itself.
 pub(crate) fn read_lines<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
-    let Ok(file) = fs::File::open(path) else { return Vec::new() };
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
-        .collect()
+    let bytes = fs::read(path).unwrap_or_default();
+    bytes.split(|&b| b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect()
 }
 
-fn append<T: Serialize>(path: &Path, value: &T) {
-    let Ok(mut line) = serde_json::to_string(value) else { return };
-    line.push('\n');
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(line.as_bytes());
+fn append<T: Serialize>(path: &Path, values: &[T]) -> io::Result<()> {
+    let mut lines = Vec::new();
+    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    // A write that was cut short left half a line, which must not swallow the next one.
+    if file.seek(SeekFrom::End(0))? > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            lines.push(b'\n');
+        }
     }
+    for value in values {
+        serde_json::to_writer(&mut lines, value)?;
+        lines.push(b'\n');
+    }
+    file.write_all(&lines)?;
+    file.sync_data()
+}
+
+/// Replaces a file in one step, so a crash leaves the old or the new one, never half of
+/// it, and OneDrive never uploads half a file.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_data()?;
+    drop(file);
+    fs::rename(&tmp, path)
 }
 
 /// A fresh, empty data folder for one test.
@@ -444,6 +520,43 @@ mod tests {
     #[test]
     fn without_onedrive_sync_is_unavailable() {
         assert_eq!(Store::open_at(test_dir()).sync_state(), SyncState::Unavailable);
+    }
+
+    #[test]
+    fn damaged_lines_cost_only_themselves() {
+        let dir = test_dir();
+        let mut store = Store::open_at(dir.clone());
+        for i in 0..3 {
+            store.add_study(study(i * 100_000, i * 100_000 + 60_000));
+        }
+        let file = dir.join("study.jsonl");
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[3] = 0xFF;
+        bytes.extend(b"{\"start\":900000,\"en");
+        fs::write(&file, bytes).unwrap();
+        let mut store = Store::open_at(dir.clone());
+        assert_eq!(store.study.len(), 2, "the first line is damaged, the last one cut off");
+        store.add_study(study(1_000_000, 1_060_000));
+        assert_eq!(Store::open_at(dir).study.len(), 3, "what comes after the cut line is kept");
+    }
+
+    #[test]
+    fn what_cannot_be_saved_is_kept_and_saved_later() {
+        let dir = test_dir();
+        let mut store = Store::open_at(dir.clone());
+        // A folder in the file's place makes every write fail.
+        let blocked = dir.join("study.jsonl");
+        fs::create_dir(&blocked).unwrap();
+        store.mark_running(0, 30_000);
+        store.add_study(study(0, 60_000));
+        store.clear_running();
+        assert!(store.unsaved() && !store.save_again());
+        store.mark_running(70_000, 80_000);
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(Store::open_at(dir.clone()).study, vec![study(0, 60_000)], "the next start still finds it");
+        fs::remove_file(&blocked).unwrap();
+        assert!(store.save_again() && !store.unsaved());
+        assert_eq!(Store::open_at(dir).study, vec![study(0, 60_000)]);
     }
 
     #[test]

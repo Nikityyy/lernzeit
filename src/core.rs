@@ -280,14 +280,19 @@ impl Core {
         self.sync_listening(at);
     }
 
-    /// Saves the running stretch every 30 seconds, so a crash loses at most that.
+    /// Saves the running stretch every 30 seconds, so a crash loses at most that, and
+    /// whatever could not be saved before.
     pub fn tick(&mut self, now: Ms) {
         self.check_in(now);
-        if let Some(since) = self.running_since() {
-            if now - self.last_mark >= 30_000 {
-                self.last_mark = now;
-                self.store.mark_running(since, now);
-            }
+        if now - self.last_mark < 30_000 {
+            return;
+        }
+        self.last_mark = now;
+        let saved = self.store.save_again();
+        match self.running_since() {
+            Some(since) => self.store.mark_running(since, now),
+            None if saved => self.store.clear_running(),
+            None => {}
         }
     }
 

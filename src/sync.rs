@@ -7,7 +7,7 @@
 //! Windows installation it belongs to, so a renamed PC keeps its folder and two PCs with
 //! the same name get `NAME` and `NAME-2`.
 
-use crate::store::{read_lines, Listen, Study};
+use crate::store::{read_lines, write_atomic, Listen, Study};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -275,14 +275,6 @@ fn device_dirs(root: &Path) -> impl Iterator<Item = PathBuf> {
 fn owner(dir: &Path) -> Option<String> {
     let device: Device = serde_json::from_slice(&fs::read(dir.join(DEVICE)).ok()?).ok()?;
     Some(device.id)
-}
-
-/// Writes through a temporary file, so OneDrive never uploads half a file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
 }
 
 /// A PC name made safe for a folder name.
